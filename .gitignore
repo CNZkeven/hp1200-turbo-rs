@@ -1,0 +1,38 @@
+# Rust / Cargo build outputs
+hp1200_rust_driver/target/
+hp1200_rust_driver/target-ocm-fix/
+**/target*/
+**/*.rs.bk
+
+# Crash dumps / extracted memory images / trace logs (diagnostic artifacts)
+*.dmp
+*.mem
+crash_dumps/
+ocm_trace.log
+
+# Proprietary HP driver binaries & local DriverStore backups (DO NOT commit to public GitHub)
+original_driver/
+install_backup_*/
+install_logs/
+
+# Generated optimized binary bundle & sample print streams (publish binaries via GitHub Releases instead)
+optimized_driver/
+*.pcl3
+*.pclm
+
+# Local reverse-engineering disassembly dumps & temporary build outputs
+# (raw disassembly of proprietary HP binaries — reproduce locally via analysis/*.py;
+#  never distribute HP/Monotype copyrighted code, even as disassembly text)
+analysis/disasm/
+analysis/*.asm
+analysis/*_headers.txt
+analysis/__pycache__/
+analysis/*.exe
+analysis/_check_js.js
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

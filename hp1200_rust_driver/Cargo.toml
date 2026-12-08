@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hp1200-core",
+    "crates/hp1200-dll",
+    "crates/hp1200-ocm",
+    "crates/hp1200-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

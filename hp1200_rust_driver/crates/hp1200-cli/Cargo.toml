@@ -1,0 +1,11 @@
+[package]
+name = "hp1200-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hp1200_opt"
+path = "src/main.rs"
+
+[dependencies]
+hp1200-core = { path = "../hp1200-core" }

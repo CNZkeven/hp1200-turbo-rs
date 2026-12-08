@@ -1,0 +1,12 @@
+[package]
+name = "hp1200-dll"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "hp1200_driver_rs"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+hp1200-core = { path = "../hp1200-core" }

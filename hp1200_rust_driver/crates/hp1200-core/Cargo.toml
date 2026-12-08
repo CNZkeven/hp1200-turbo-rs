@@ -1,0 +1,8 @@
+[package]
+name = "hp1200-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "hp1200_core"
+path = "src/lib.rs"
