@@ -161,7 +161,7 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 ```
 - 文件试印输出 **1,071,834 B** 合法 PCL3GUI（`@PJL ENTER LANGUAGE=PCL3GUI`），原版基线 ~1,865,313 B；打印处理器返回 `0x0`；提权轮询确认 `printfilterpipelinesvc` 加载现役包内 Rust `hpygiddrv31.dll`。
 - 正式无 trace 版 DLL：292,864 B，SHA256 `647935CBD6651FDEF29830F2BFFE9E0B8E6DA9FD8ED2DE5BB90962644F087FFC`；与 trace 版输出哈希一致（`f5b31aec…`），证明日志不影响光栅。
-- 诊断资产：崩溃 dump `C:\ProgramData\HP1200CrashDumps\printfilterpipelinesvc.exe.44552/46416.dmp`；cdb 分析 `install_logs\crash_analysis_20261209_003324.txt`；宿主/OCM 反汇编 `analysis\hpbxps_wrapper_all.asm`、`analysis\ocm_query_impl.asm`。
+- 诊断资产（均为本地、不入库）：cdb 崩溃分析 `install_logs\crash_analysis_20261209_003324.txt`（保留）；宿主/OCM 反汇编 `analysis\hpbxps_wrapper_all.asm`、`analysis\ocm_query_impl.asm`（`.gitignore` 排除，本地经 `analysis/*.py` 复现）。原始崩溃 dump（`printfilterpipelinesvc.exe.44552/46416.dmp`，约 191 MB）与 `ocm_trace.log` 已于收尾清理删除，结论已固化于本报告与 `crash_analysis`。
 
 ---
 
