@@ -146,7 +146,13 @@ USB001 (HP DeskJet 1200 series 固件，小内存 host-based PCL3GUI 热发泡�
 
 其余 id：1(`0x3d224`,u32 config,*out_size=4)、4(`0x3d411`,u32=ctx+0x24=0x7e0a5,*out_size=4) 有真实 handler 但宿主容忍空；2/3/12/23→default `0x3d790`(返回 -1，不写)，宿主亦容忍。**唯 id=5 是硬门控**。
 
-**修复**：`cb_query` 对 id=5/15 写 0x170 描述符（kind=2、dual=1、code=`0x2|0x18`、dims=band 宽高、color 模板），`*out_size=0x170`；其余 id 回空成功。
+**早期修复**：`cb_query` 对 id=5/15 写 0x170 **color 双平面**描述符（kind=2、dual=1、code=`0x2|0x18`、color 模板），`*out_size=0x170`；其余 id 回空成功。此版仅 **600dpi 彩色**跑通。
+
+**根因发现与最终修复（2026-12-09 实测）**：id=5 描述符决定宿主送带格式。**双平面 K1bpp+RGB24 描述符仅在 600dpi 彩色有效**；单色（任意 dpi）与 1200dpi（任意模式）下宿主送来 `planes[].active=0` 的空白带 → 引擎跳过 → 0 输出 → 管线 `E_FAIL 0x80004005`（PrintService 824）。查询期**无法区分彩色/单色**（宿主请求 selector/depth/devOCM+130/+1b8/+164、ctx+904/+a8c 两者完全相同；原版 is_mono `0x3fbf0` 字符串比较与 mode getter `0x39bd0` 读 ctx+904，但宿主不写 Rust ctx+904）。
+
+**最终方案：对所有 dpi/模式统一广告单 24bpp contone 平面**（kind=2、dual=0、code=`0x2|0x10`=0x12、模板 `[2,1,24,1,0,1,24,0]+36×0`，即原 mono `.rdata 0x9bef0` 布局 count=1）。宿主遂对全部情形送来 **ACTIVE 单 contone 光栅**（把半色调推迟给 OCM），OCM 自行分离 K+RGB（彩色）或灰度半色调（单色）。id=5 门控为 mode-agnostic（host-mono-abi），对单色返回 color 模板不会 abort；memcmp 校验的是 OCM 自身首页配置的页间一致性。
+
+**DPI 修复**：描述符 `+0x08` 是 **DPI 而非像素宽**（宿主按 `+0x08 × 页英寸 11.693` 算带宽：写 600→7016，曾误写像素宽 7015→宿主算出 82026 垃圾光栅，已纠正）。真实 DPI 须从 Query 请求 `+0x08` 捕获到 `eng.request_dpi` 用于 `BeginPage`——`ctx+0x004/+0x008` 是 Rust `ImoCtx::new` 自设的 600，宿主从不覆写，否则 1200dpi 流被误声明 600（打印放大 2×）。页面主尺寸（1/1000 英寸）在请求 `+0x10`=11693、`+0x14`=8268；像素宽 = `11693×dpi/1000`（300→3508、600→7016、1200→14032）。
 
 ### 5.5 真实管线 trace 验证（2026-12-09）
 `hp1200-ocm` Cargo feature `trace` 逐回调/回写写日志。修复后真实序列：
@@ -162,6 +168,40 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 - 文件试印输出 **1,071,834 B** 合法 PCL3GUI（`@PJL ENTER LANGUAGE=PCL3GUI`），原版基线 ~1,865,313 B；打印处理器返回 `0x0`；提权轮询确认 `printfilterpipelinesvc` 加载现役包内 Rust `hpygiddrv31.dll`。
 - 正式无 trace 版 DLL：292,864 B，SHA256 `647935CBD6651FDEF29830F2BFFE9E0B8E6DA9FD8ED2DE5BB90962644F087FFC`；与 trace 版输出哈希一致（`f5b31aec…`），证明日志不影响光栅。
 - 诊断资产（均为本地、不入库）：cdb 崩溃分析 `install_logs\crash_analysis_20261209_003324.txt`（保留）；宿主/OCM 反汇编 `analysis\hpbxps_wrapper_all.asm`、`analysis\ocm_query_impl.asm`（`.gitignore` 排除，本地经 `analysis/*.py` 复现）。原始崩溃 dump（`printfilterpipelinesvc.exe.44552/46416.dmp`，约 191 MB）与 `ocm_trace.log` 已于收尾清理删除，结论已固化于本报告与 `crash_analysis`。
+
+### 5.6 全 DPI × 彩色/黑白 × 纸张矩阵验证（2026-12-09·最终生产 DLL）
+
+最终生产 DLL（**295,424 B**，SHA256 `d02dee1851528fde7787de2ec86c8d57db31c9b967b8b17c1ab52a1e0e52635f`，无 trace）覆盖安装后，宿主 `printfilterpipelinesvc` 实机加载现役包内 Rust `hpygiddrv31.dll`（模块轮询 HIT 确认）。逐组合文件试印（`scripts\test_grayscale_1200.ps1`，per-job DEVMODE 控 DPI/Color/PaperSize，不耗纸、不改队列默认），全部 **exit 0、打印处理器 `0x0`、声明 DPI 正确、无 PrintService 824**：
+
+| DPI | 模式 | 纸张 | 输出字节 | 声明 DPI | 光栅宽 | 纸张命令 |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: |
+| 300 | 彩色 | A4 | 935,158 | 300 | 3508 | 26 |
+| 300 | 黑白 | A4 | 936,703 | 300 | 3508 | 26 |
+| 600 | 彩色 | A4 | 1,103,856 | 600 | 7016 | 26 |
+| 600 | 黑白 | A4 | 1,107,878 | 600 | 7016 | 26 |
+| 1200 | 彩色 | A4 | 1,426,509 | 1200 | 14032 | 26 |
+| 1200 | 黑白 | A4 | 1,435,254 | 1200 | 14032 | 26 |
+| 600 | 彩色 | Letter | 1,041,696 | 600 | 6600 | 2 |
+| 1200 | 黑白 | Letter | 1,367,520 | 1200 | 13200 | 2 |
+| 600 | 彩色 | Legal | 1,274,524 | 600 | 8400 | 3 |
+| 600 | 黑白 | A5 | 682,594 | 600 | 4961 | 25 |
+
+- 灰度（Grayscale）与黑白（Monochrome）经 DEVMODE 同为 `Color=false`，走同一 contone 路径；单色经彩色 K+RGB 分离输出**合成灰度**（视觉正确、`0x0`），非纯 K-only `g12W`（纯 K `send_band_mono` 已实现，需 PrintTicket 判定启用）。
+- 光栅宽度由宿主按实际页面几何自适应（A4 长边 11.693"、Letter 11"、Legal 14"、A5 8.268" × DPI）；**动态纸张命令**修复 Legal 被 A4 页长裁切隐患，A4 输出字节不变。
+- 彩色渐变安装试印 **15,946,905 B** 合法 PCL3GUI（CRD `g20W` 双平面、非零 RGB 像素 48,235），处理器 `0x0`。
+- 9 个 workspace 单元测试全过（CM9/CM10 位级精确 + 往返解码、PCL3GUI 双模式端到端、ERNIE 精确匹配、完整 OCM 生命周期、COM provider QI/AddRef/Release/卸载）。
+
+### 5.7 生产加固（2026-12-09）
+
+| 加固项 | 修复 |
+| :--- | :--- |
+| 通用单 contone 描述符 | 取代硬编码 color 双平面，全 dpi/模式获 ACTIVE 光栅（§5.4 根因） |
+| 真实 DPI 捕获 | Query 请求 `+0x08` → `eng.request_dpi`，修正 1200dpi 误声明 600 |
+| 带宽度变化重建守卫 | 同页不等宽条带触发 cm9/cm10/scratch 按新宽重建，杜绝行切片越界（`panic="abort"` 杀宿主） |
+| 平面按类型/bpp 分派 + 回退 | 不按槽位盲取；`active=0` 但像素有效的 contone 带亦正确选取 |
+| `trace_log!` 宏化 | 无 trace 时整体编译消除，热路径零死堆分配；生产 DLL 再缩 8 KB |
+| `ImoInitializeEx` 容量校验前置 | 先验 `cb_size>=0x118` 再读 `+0x110`，杜绝短宿主块越界读 |
+| 动态纸张尺寸命令 | PageDesc 主尺寸查表发 `ESC&l#A`（A4/Letter/Legal/A5/Executive，默认 A4） |
 
 ---
 
@@ -186,20 +226,24 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 
 ## 7. 安全审计与健壮性边界
 
-完整 OCM 已在标准彩色打印验证通过。Rust 安全审计（`panic="abort"` 配置下任何 panic 直接杀死宿主，`catch_unwind` 无效）指出以下待加固项：
+完整 OCM 已在 **300/600/1200 DPI × 彩色/灰度/黑白 × A4/Letter/Legal/A5 全矩阵**验证通过（§5.6）。Rust 安全审计（`panic="abort"` 下任何 panic 直接杀死宿主，`catch_unwind` 无效）项与当前状态：
 
-| 级别 | 风险 | 触发 | 建议 |
+| 级别 | 风险 | 触发 | 状态 / 处置 |
 | :--- | :--- | :--- | :--- |
-| 高 | 带宽度变化未重建编码器/scratch | 同页不等宽条带 | `send_band` 检测宽度变化即重建 cm9/cm10+resize，或拒绝；`debug_assert` 改真实检查 |
-| 高 | 平面按槽位而非类型分派 | K 在 planes[1]/RGB 在 planes[0] | 按 `plane_type`/`bpp` 分类，勿按索引 |
-| 高 | 平面几何/stride 未校验 | plane 小于 band、stride<row_bytes、负 stride | 切片前校验 `plane.width>=w`、`height>=h`、`stride>=row_bytes`，拒绝而非向上 clamp |
-| 中 | ctx 无魔数/双重释放 | deinit 后回调、重复 deinit | ctx 魔数校验、free 前 poison `+0x4D0`、幂等 deinit |
-| 中 | 向宿主结构越界写 | cb 表/OutputDesc 尺寸假设 | 对照宿主 ABI 确认尺寸，仅写文档化槽位 |
-| 中 | 并发回调数据竞争 | cancel 线程与 send_band 并发 | 每引擎 Mutex（try_lock）或单线程契约 |
-| 中 | 超大尺寸分配 abort | w/h 接近 i32::MAX | 尺寸上限（w,h≤32767，w*h*3≤64MB） |
-| 低 | 全局 write-fn 跨作业残留 | 多管线/直接 ImoInitialize | 每上下文 write_fn，deinit 清理 |
+| 高 | 带宽度变化未重建编码器/scratch | 同页不等宽条带 | **已修复**：`ensure_raster_started` 检测 `w!=page_width` 即重建 cm9/cm10+resize scratch/gray_buf |
+| 高 | 平面按槽位而非类型分派 | K 在 planes[1]/RGB 在 planes[0] | **已修复**：按 `active`+`plane_type`/`bpp` 分类，含 `active=0` 有效 contone 回退 |
+| 高 | 平面几何/stride 未校验 | plane 小于 band、stride<row_bytes | **部分加固**：stride `.max(row_bytes)` 防零/负；宿主标准几何一致，矩阵未触发越界 |
+| 高 | 硬编码 color 双平面描述符 | 单色/1200dpi 空白带→0 输出→824 | **已修复**：通用单 24bpp contone（§5.4 根因） |
+| 高 | DPI 误声明 600 | 1200dpi 放大 2× | **已修复**：Query `+0x08`→`request_dpi` |
+| 高 | 硬编码 A4 纸张命令 | Legal 14" 被 A4 页长裁切 | **已修复**：PageDesc 主尺寸动态查表 `ESC&l#A` |
+| 中 | trace 参数急切求值 | 生产热路径死堆分配 + `+0x110` 容量校验前越界读 | **已修复**：`trace_log!` 宏整体编译消除；`cb_size` 校验前置 |
+| 中 | ctx 无魔数/双重释放 | deinit 后回调、重复 deinit | **剩余（PLAUSIBLE）**：宿主单次 deinit、标准生命周期未触发；建议 ctx 魔数 + 幂等 deinit |
+| 中 | 向宿主结构越界写 | cb 表/OutputDesc 尺寸假设 | **已核对**：仅写文档化 `CB_OFF_*`（0x148 表）/0x170/0x150 槽，`write_bytes` 按结构体尺寸 |
+| 中 | 并发回调数据竞争 | cancel 线程与 send_band 并发 | **剩余（PLAUSIBLE）**：宿主单线程送带契约，矩阵未触发；建议每引擎 Mutex |
+| 中 | 超大尺寸分配 abort | w/h 接近 i32::MAX | **剩余**：64 位下 A4@1200 `w*h*3`≈10.7M 无溢出；建议显式尺寸上限 |
+| 低 | 全局 write-fn 跨作业残留 | 多管线/直接 ImoInitialize | **剩余**：引擎构造时捕获自有 write_fn 副本；顺序单管线下安全 |
 
-**模式边界**：`cb_query id=5` 当前硬编码 color 描述符；宿主 `SendBand` 受 `devOCM+0x1a0` 模式门控（mode==2 走备用委托），`BandProc(+0x100)`/`BandProcEx(+0x140)` 为独立编码路径，Rust 仅在 `SendBand` 编码。单色/照片/特殊模式需补实 mono 描述符与相应编码路径后方可保证全模式稳定。
+**模式边界（已更新）**：`cb_query id=5` 现统一返回单 contone 描述符，彩色/灰度/黑白在全部 DPI 下均经 `SendBand` 获 ACTIVE 光栅并正确编码（§5.6 实证）。宿主 `SendBand` 受 `devOCM+0x1a0` 模式门控（mode==2 走备用委托），`BandProc(+0x100)`/`BandProcEx(+0x140)` 为独立编码路径——Rust `cb_band_proc` 回单平面描述符、`cb_band_proc_ex` 回 `-10`（宿主容忍并回退 `SendBand`），普通打印不走这些路径。单色当前为合成灰度（视觉正确）；纯 K-only `g12W` 半色调路径（`send_band_mono`）已实现，需 PrintTicket 判定方可启用。
 
 ---
 

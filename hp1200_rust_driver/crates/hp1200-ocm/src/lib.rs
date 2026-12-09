@@ -26,7 +26,7 @@ use engine::OcmEngine;
 const DLL_PROCESS_ATTACH: u32 = 1;
 
 #[cfg(feature = "trace")]
-pub(crate) fn trace_log(msg: &str) {
+pub(crate) fn trace_log_write(msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -37,9 +37,20 @@ pub(crate) fn trace_log(msg: &str) {
     }
 }
 
+// `trace_log!` takes a single expr (a string literal or `&format!(...)`). Without the
+// `trace` feature it expands to NOTHING, so the argument is never evaluated: no dead
+// heap allocations on the hot per-band/per-chunk path, and no eager reads of host
+// fields (e.g. HostServices+0x110) before their capacity checks. With `trace`, it
+// forwards the already-built message to the file writer.
+#[cfg(feature = "trace")]
+macro_rules! trace_log {
+    ($msg:expr) => { $crate::trace_log_write($msg) };
+}
 #[cfg(not(feature = "trace"))]
-#[inline(always)]
-pub(crate) fn trace_log(_msg: &str) {}
+macro_rules! trace_log {
+    ($msg:expr) => {};
+}
+pub(crate) use trace_log;
 
 static HOST_WRITE_FN: Mutex<Option<ImxJobDataWriteFn>> = Mutex::new(None);
 
@@ -115,7 +126,7 @@ unsafe extern "system" fn provider_initialize_ex(
     a5: *mut *mut c_void,
     a6: u8,
 ) -> i32 {
-    trace_log(&format!(
+    trace_log!(&format!(
         "provider_initialize_ex a1={:p} a2={:p} a3={:p} a4={:p} a5={:p} a6={}",
         a1, a2, a3, a4, a5, a6
     ));
@@ -149,23 +160,23 @@ unsafe fn engine_from_ctx<'a>(ctx: *mut c_void) -> Option<&'a mut OcmEngine> {
 // ============================================================================
 
 unsafe extern "system" fn cb_abort(ctx: *mut c_void) -> i32 {
-    trace_log(&format!("cb_abort ctx={:p}", ctx));
+    trace_log!(&format!("cb_abort ctx={:p}", ctx));
     let rc = match engine_from_ctx(ctx) {
         Some(eng) => eng.end_job(),
         None => IMO_ERR_GENERIC,
     };
-    trace_log(&format!("cb_abort rc={}", rc));
+    trace_log!(&format!("cb_abort rc={}", rc));
     rc
 }
 
 unsafe extern "system" fn cb_send_band(ctx: *mut c_void, band: *const ImoBand) -> i32 {
-    trace_log(&format!("cb_send_band ctx={:p} band={:p}", ctx, band));
+    trace_log!(&format!("cb_send_band ctx={:p} band={:p}", ctx, band));
     if band.is_null() {
-        trace_log("cb_send_band null band -> -4");
+        trace_log!("cb_send_band null band -> -4");
         return IMO_ERR_INVALID_ARG;
     }
     let b = &*band;
-    trace_log(&format!(
+    trace_log!(&format!(
         "cb_send_band id={} x={} y={} w={} h={} p0(act={},ty={},bpp={},fl={},w={},h={},st={},px={:p}) p1(act={},ty={},bpp={},fl={},w={},h={},st={},px={:p})",
         b.id, b.x, b.y, b.width, b.height,
         b.planes[0].active, b.planes[0].plane_type, b.planes[0].bpp, b.planes[0].flags, b.planes[0].width, b.planes[0].height, b.planes[0].stride, b.planes[0].pixels,
@@ -175,27 +186,27 @@ unsafe extern "system" fn cb_send_band(ctx: *mut c_void, band: *const ImoBand) -
         Some(eng) => eng.send_band(b),
         None => IMO_ERR_GENERIC,
     };
-    trace_log(&format!("cb_send_band rc={}", rc));
+    trace_log!(&format!("cb_send_band rc={}", rc));
     rc
 }
 
 unsafe extern "system" fn cb_end_job_cleanup(ctx: *mut c_void) -> i32 {
-    trace_log(&format!("cb_end_job_cleanup ctx={:p}", ctx));
+    trace_log!(&format!("cb_end_job_cleanup ctx={:p}", ctx));
     let rc = match engine_from_ctx(ctx) {
         Some(eng) => eng.end_job(),
         None => IMO_ERR_GENERIC,
     };
-    trace_log(&format!("cb_end_job_cleanup rc={}", rc));
+    trace_log!(&format!("cb_end_job_cleanup rc={}", rc));
     rc
 }
 
 unsafe extern "system" fn cb_end_page(ctx: *mut c_void) -> i32 {
-    trace_log(&format!("cb_end_page ctx={:p}", ctx));
+    trace_log!(&format!("cb_end_page ctx={:p}", ctx));
     let rc = match engine_from_ctx(ctx) {
         Some(eng) => eng.end_page(),
         None => IMO_ERR_GENERIC,
     };
-    trace_log(&format!("cb_end_page rc={}", rc));
+    trace_log!(&format!("cb_end_page rc={}", rc));
     rc
 }
 
@@ -207,12 +218,12 @@ unsafe extern "system" fn cb_query(
     out_size: *mut u32,
     out_buf: *mut c_void,
 ) -> i32 {
-    trace_log(&format!(
+    trace_log!(&format!(
         "cb_query ctx={:p} id={} in_size={} in_buf={:p} out_size={:p} out_buf={:p}",
         ctx, _query_id, _in_size, _in_buf, out_size, out_buf
     ));
     if engine_from_ctx(ctx).is_none() {
-        trace_log("cb_query no engine -> -1");
+        trace_log!("cb_query no engine -> -1");
         return IMO_ERR_GENERIC;
     }
     // Query id=5 (id=15 shares the case) is the band-processing capability gate.
@@ -227,31 +238,46 @@ unsafe extern "system" fn cb_query(
         && _in_size >= 0x68
     {
         let cap = *out_size;
-        trace_log(&format!("cb_query id5 capacity=0x{:x}", cap));
+        trace_log!(&format!("cb_query id5 capacity=0x{:x}", cap));
         if cap < 0x170 {
-            trace_log("cb_query id5 capacity<0x170 -> -5");
+            trace_log!("cb_query id5 capacity<0x170 -> -5");
             return -5;
         }
+        let req = _in_buf as *const u8;
+        // Request +0x08 = dpi_x. Capture the real job DPI here: ctx+0x004/+0x008 are
+        // Rust-self-set 600 and the host never overwrites them.
+        let r08 = unsafe { (req.add(0x08) as *const u32).read_unaligned() };
+        if let Some(eng) = engine_from_ctx(ctx) {
+            eng.request_dpi = r08.clamp(150, 1200) as u16;
+        }
         let band = &*(_in_buf as *const ImoBand);
+        // UNIVERSAL single 24bpp contone descriptor (original mono .rdata 0x9bef0 layout:
+        // count=1, entry0 type0 bpp24). The host then delivers ACTIVE contone raster for
+        // EVERY dpi/mode and defers halftoning to the OCM, which splits K+RGB (color) or
+        // halftones (mono). A dual K1bpp+RGB24 descriptor only works at 600dpi color;
+        // mono and 1200dpi get inactive/blank bands -> 0 output -> pipeline crash.
+        // The host interprets descriptor +0x08 as DPI (band_width = +0x08 * page_inches),
+        // so write the request DPI there (band.width == req+0x0C == dpi_y).
         let o = out_buf as *mut u8;
-        ptr::write_bytes(o, 0, 0x170);
-        *o = 2; // kind: color
-        *o.add(1) = 1; // dual-plane K+RGB
-        (o.add(4) as *mut u32).write_unaligned(0x2 | 0x18);
-        (o.add(8) as *mut u32).write_unaligned(band.width as u32);
-        (o.add(0xc) as *mut u32).write_unaligned(band.height as u32);
-        // 176-byte color plane template (original .rdata 0x18009bfa0).
-        let color_t: [u32; 44] = [
-            6, 1, 24, 2, 3, 2, 1, 0, 0, 0, 1, 24,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        ptr::copy_nonoverlapping(color_t.as_ptr(), o.add(0x10) as *mut u32, 44);
-        *out_size = 0x170;
-        trace_log(&format!(
-            "cb_query id5 wrote 0x170 desc w={} h={} rc=0",
-            band.width, band.height
+        unsafe {
+            ptr::write_bytes(o, 0, 0x170);
+            *o = 2; // kind: color output flag
+            *o.add(1) = 0; // single plane
+            (o.add(4) as *mut u32).write_unaligned(0x2 | 0x10);
+            (o.add(8) as *mut u32).write_unaligned(band.width as u32);
+            (o.add(0xc) as *mut u32).write_unaligned(band.height as u32);
+            let contone_t: [u32; 44] = [
+                2, 1, 24, 1, 0, 1, 24, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            ptr::copy_nonoverlapping(contone_t.as_ptr(), o.add(0x10) as *mut u32, 44);
+            *out_size = 0x170;
+        }
+        trace_log!(&format!(
+            "cb_query id5 single-contone dpi={} desc w={} h={} rc=0",
+            r08, band.width, band.height
         ));
         return IMO_OK;
     }
@@ -262,12 +288,12 @@ unsafe extern "system" fn cb_query(
     if !out_buf.is_null() {
         ptr::write_bytes(out_buf as *mut u8, 0, 16);
     }
-    trace_log("cb_query rc=0 (empty)");
+    trace_log!("cb_query rc=0 (empty)");
     IMO_OK
 }
 
 unsafe extern "system" fn cb_start_page_cmd(ctx: *mut c_void) -> i32 {
-    trace_log(&format!("cb_start_page_cmd ctx={:p}", ctx));
+    trace_log!(&format!("cb_start_page_cmd ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(_) => IMO_OK,
         None => IMO_ERR_GENERIC,
@@ -280,7 +306,7 @@ unsafe extern "system" fn cb_duplex_dialog(
     _a3: u32,
     _a4: *mut c_void,
 ) -> i32 {
-    trace_log(&format!("cb_duplex_dialog ctx={:p} a2={} a3={}", ctx, _a2, _a3));
+    trace_log!(&format!("cb_duplex_dialog ctx={:p} a2={} a3={}", ctx, _a2, _a3));
     match engine_from_ctx(ctx) {
         Some(_) => IMO_OK,
         None => IMO_ERR_GENERIC,
@@ -288,7 +314,7 @@ unsafe extern "system" fn cb_duplex_dialog(
 }
 
 unsafe extern "system" fn cb_begin_doc(ctx: *mut c_void, _doc_desc: *const c_void) -> i32 {
-    trace_log(&format!("cb_begin_doc ctx={:p}", ctx));
+    trace_log!(&format!("cb_begin_doc ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(eng) => eng.begin_job(),
         None => IMO_ERR_GENERIC,
@@ -296,7 +322,7 @@ unsafe extern "system" fn cb_begin_doc(ctx: *mut c_void, _doc_desc: *const c_voi
 }
 
 unsafe extern "system" fn cb_end_doc(ctx: *mut c_void, _unused: *const c_void) -> i32 {
-    trace_log(&format!("cb_end_doc ctx={:p}", ctx));
+    trace_log!(&format!("cb_end_doc ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(eng) => eng.end_job(),
         None => IMO_ERR_GENERIC,
@@ -304,21 +330,21 @@ unsafe extern "system" fn cb_end_doc(ctx: *mut c_void, _unused: *const c_void) -
 }
 
 unsafe extern "system" fn cb_begin_job(ctx: *mut c_void, _job_desc: *const c_void) -> i32 {
-    trace_log(&format!("cb_begin_job ctx={:p} desc={:p}", ctx, _job_desc));
+    trace_log!(&format!("cb_begin_job ctx={:p} desc={:p}", ctx, _job_desc));
     let rc = match engine_from_ctx(ctx) {
         Some(eng) => eng.begin_job(),
         None => IMO_ERR_GENERIC,
     };
-    trace_log(&format!("cb_begin_job rc={}", rc));
+    trace_log!(&format!("cb_begin_job rc={}", rc));
     rc
 }
 
 unsafe extern "system" fn cb_begin_page(ctx: *mut c_void, page_desc: *const PageDesc) -> i32 {
-    trace_log(&format!("cb_begin_page ctx={:p} pd={:p}", ctx, page_desc));
+    trace_log!(&format!("cb_begin_page ctx={:p} pd={:p}", ctx, page_desc));
     let eng = match engine_from_ctx(ctx) {
         Some(e) => e,
         None => {
-            trace_log("cb_begin_page no engine -> -1");
+            trace_log!("cb_begin_page no engine -> -1");
             return IMO_ERR_GENERIC;
         }
     };
@@ -329,16 +355,23 @@ unsafe extern "system" fn cb_begin_page(ctx: *mut c_void, page_desc: *const Page
         (0, 0)
     };
     let imo_ctx = &*(ctx as *const ImoCtx);
-    let dpi_x = imo_ctx.read_u32(0x004).clamp(150, 1200) as u16;
-    let dpi_y = imo_ctx.read_u32(0x008).clamp(150, 1200) as u16;
-    trace_log(&format!("cb_begin_page w={} h={} dpi={}x{}", w, h, dpi_x, dpi_y));
-    let rc = eng.begin_page(w, h, dpi_x, dpi_y, false);
-    trace_log(&format!("cb_begin_page rc={}", rc));
+    // Real DPI comes from the Query id=5 request (eng.request_dpi); ctx+0x004/+0x008
+    // are Rust-self-set 600 and the host does not overwrite them.
+    let dpi_x = if eng.request_dpi > 0 {
+        eng.request_dpi
+    } else {
+        imo_ctx.read_u32(0x004).clamp(150, 1200) as u16
+    };
+    let dpi_y = dpi_x;
+    let mono = eng.mono_requested;
+    trace_log!(&format!("cb_begin_page w={} h={} dpi={}x{} mono={}", w, h, dpi_x, dpi_y, mono));
+    let rc = eng.begin_page(w, h, dpi_x, dpi_y, mono);
+    trace_log!(&format!("cb_begin_page rc={}", rc));
     rc
 }
 
 unsafe extern "system" fn cb_end_page2(ctx: *mut c_void, _page_desc: *const PageDesc) -> i32 {
-    trace_log(&format!("cb_end_page2 ctx={:p}", ctx));
+    trace_log!(&format!("cb_end_page2 ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(eng) => eng.end_page(),
         None => IMO_ERR_GENERIC,
@@ -346,7 +379,7 @@ unsafe extern "system" fn cb_end_page2(ctx: *mut c_void, _page_desc: *const Page
 }
 
 unsafe extern "system" fn cb_start_block(ctx: *mut c_void, _block_desc: *const c_void) -> i32 {
-    trace_log(&format!("cb_start_block ctx={:p}", ctx));
+    trace_log!(&format!("cb_start_block ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(_) => IMO_OK,
         None => IMO_ERR_GENERIC,
@@ -354,7 +387,7 @@ unsafe extern "system" fn cb_start_block(ctx: *mut c_void, _block_desc: *const c
 }
 
 unsafe extern "system" fn cb_end_block(ctx: *mut c_void, _unused: *const c_void) -> i32 {
-    trace_log(&format!("cb_end_block ctx={:p}", ctx));
+    trace_log!(&format!("cb_end_block ctx={:p}", ctx));
     match engine_from_ctx(ctx) {
         Some(_) => IMO_OK,
         None => IMO_ERR_GENERIC,
@@ -368,7 +401,7 @@ unsafe extern "system" fn cb_query_color(
     out_desc: *mut OutputDesc150,
     _rect_info: *const c_void,
 ) -> i32 {
-    trace_log(&format!("cb_query_color ctx={:p} kind={} color_in={:p} out_desc={:p}", ctx, kind, color_in, out_desc));
+    trace_log!(&format!("cb_query_color ctx={:p} kind={} color_in={:p} out_desc={:p}", ctx, kind, color_in, out_desc));
     if engine_from_ctx(ctx).is_none() || out_desc.is_null() {
         return IMO_ERR_GENERIC;
     }
@@ -404,7 +437,7 @@ unsafe extern "system" fn cb_band_proc(
     out_desc: *mut OutputDesc150,
     _flags_desc: *const c_void,
 ) -> i32 {
-    trace_log(&format!("cb_band_proc ctx={:p} in_band={:p} out_desc={:p}", ctx, in_band, out_desc));
+    trace_log!(&format!("cb_band_proc ctx={:p} in_band={:p} out_desc={:p}", ctx, in_band, out_desc));
     if engine_from_ctx(ctx).is_none() || in_band.is_null() || out_desc.is_null() {
         return IMO_ERR_GENERIC;
     }
@@ -431,16 +464,16 @@ unsafe extern "system" fn cb_band_proc_ex(
     a5: *const c_void,
     _a6: *const u32,
 ) -> i32 {
-    let kind = if !a2.is_null() { unsafe { *a2 } } else { 0 };
-    trace_log(&format!(
+    let _kind = if !a2.is_null() { unsafe { *a2 } } else { 0 };
+    trace_log!(&format!(
         "cb_band_proc_ex ctx={:p} a1={:p} a2={:p} kind={} a3={:p} a4={:p} a5={:p} a6={:p}",
-        _ctx, a1, a2, kind, a3, a4, a5, _a6
+        _ctx, a1, a2, _kind, a3, a4, a5, _a6
     ));
     if a1.is_null() || a2.is_null() || a3.is_null() || a4.is_null() || a5.is_null() {
-        trace_log("cb_band_proc_ex null arg -> -4");
+        trace_log!("cb_band_proc_ex null arg -> -4");
         return IMO_ERR_INVALID_ARG;
     }
-    trace_log("cb_band_proc_ex rc=-10");
+    trace_log!("cb_band_proc_ex rc=-10");
     IMO_ERR_NOT_IMPL
 }
 
@@ -469,7 +502,7 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "system" fn DrvPopulateFilterServices(p_property_bag: *mut c_void) -> i32 {
-    trace_log(&format!("DrvPopulateFilterServices bag={:p}", p_property_bag));
+    trace_log!(&format!("DrvPopulateFilterServices bag={:p}", p_property_bag));
     if p_property_bag.is_null() {
         return E_POINTER;
     }
@@ -485,14 +518,14 @@ pub unsafe extern "system" fn DrvPopulateFilterServices(p_property_bag: *mut c_v
     // Call pPropertyBag->vtable[3] (+0x18 = AddProperty)
     let vtable_ptr = *(p_property_bag as *const *const usize);
     if vtable_ptr.is_null() {
-        trace_log("DrvPopulateFilterServices null vtable -> E_FAIL");
+        trace_log!("DrvPopulateFilterServices null vtable -> E_FAIL");
         return E_FAIL;
     }
     let add_prop_addr = *vtable_ptr.add(3);
     let add_prop: unsafe extern "system" fn(*mut c_void, *const u16, *const VariantRaw) -> i32 =
         std::mem::transmute(add_prop_addr);
     let rc = add_prop(p_property_bag, PROVIDER_KEY_W.as_ptr(), &mut var);
-    trace_log(&format!("DrvPopulateFilterServices add_prop rc=0x{:x}", rc));
+    trace_log!(&format!("DrvPopulateFilterServices add_prop rc=0x{:x}", rc));
     rc
 }
 
@@ -515,7 +548,7 @@ pub unsafe extern "system" fn ImoInitialize(
     }
 
     let write_fn = HOST_WRITE_FN.lock().ok().and_then(|g| *g);
-    trace_log(&format!(
+    trace_log!(&format!(
         "ImoInitialize arg1={:p} dev={:p} vt={:p} ppctx={:p} flag={} write_fn_some={}",
         arg1, arg2, p_out_vtable, pp_out_ctx, flag, write_fn.is_some()
     ));
@@ -544,7 +577,7 @@ pub unsafe extern "system" fn ImoInitialize(
 
     let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
     *pp_out_ctx = ctx_ptr;
-    trace_log(&format!("ImoInitialize OK eng={:p} ctx={:p}", eng_ptr, ctx_ptr));
+    trace_log!(&format!("ImoInitialize OK eng={:p} ctx={:p}", eng_ptr, ctx_ptr));
     IMO_OK
 }
 
@@ -557,31 +590,32 @@ pub unsafe extern "system" fn ImoInitializeEx(
     pp_out_ctx: *mut *mut c_void,
     flag: u8,
 ) -> i32 {
-    trace_log(&format!(
+    trace_log!(&format!(
         "ImoInitializeEx arg1={:p} hs={:p} dev={:p} vt={:p} ppctx={:p} flag={}",
         arg1, p_host_services, dev_ocm, p_out_vtable, pp_out_ctx, flag
     ));
     if p_host_services.is_null() {
-        trace_log("ImoInitializeEx null hs -> -4");
+        trace_log!("ImoInitializeEx null hs -> -4");
         return IMO_ERR_INVALID_ARG;
     }
     let hs = &*(p_host_services as *const HostServices);
-    trace_log(&format!(
+    // The output writer ImxJobDataWrite lives at +0x110; require the block to be
+    // large enough to contain it (host supplies cb_size = 0x150) BEFORE reading
+    // +0x110, so a short host block can never be read out of bounds.
+    if hs.cb_size < 0x118 {
+        trace_log!("ImoInitializeEx cb_size too small -> -4");
+        return IMO_ERR_INVALID_ARG;
+    }
+    trace_log!(&format!(
         "ImoInitializeEx cb_size=0x{:x} write_fn={:?}",
         hs.cb_size,
         hs.job_data_write.map(|f| f as usize)
     ));
-    // The output writer ImxJobDataWrite lives at +0x110; require the block to
-    // be large enough to contain it (host supplies cb_size = 0x150).
-    if hs.cb_size < 0x118 {
-        trace_log("ImoInitializeEx cb_size too small -> -4");
-        return IMO_ERR_INVALID_ARG;
-    }
     if let Ok(mut g) = HOST_WRITE_FN.lock() {
         *g = hs.job_data_write;
     }
     let rc = ImoInitialize(arg1, dev_ocm, p_out_vtable, pp_out_ctx, flag);
-    trace_log(&format!("ImoInitializeEx rc={}", rc));
+    trace_log!(&format!("ImoInitializeEx rc={}", rc));
     rc
 }
 
