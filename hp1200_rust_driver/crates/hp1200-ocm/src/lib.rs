@@ -316,36 +316,29 @@ unsafe extern "system" fn cb_query(
         };
         let o = out_buf as *mut u8;
         unsafe {
-            ptr::write_bytes(o, 0, 0x170);
+            // PRESERVE the host PREFILL header (+0x00..+0x10). The host prefills +0x02=0x07
+            // (a format/capability byte governing whether raster IMAGES are delivered as
+            // 24bpp contone vs halftoned to 1-bit K). The original OCM never clears the
+            // buffer — it only ORs code bits and writes kind/dims/template. Clearing +0x02
+            // made the host halftone every PDF/raster image to 1-bit K -> solid black blocks.
+            // Zero only the template area we are about to (re)write.
+            ptr::write_bytes(o.add(0x10), 0, 0x160);
             *o = 1; // kind: portrait (MediaSizeWidth<=Height); single-contone wire path
             *o.add(1) = 0; // dual flag
             (o.add(8) as *mut u32).write_unaligned(dim8);
             (o.add(0xc) as *mut u32).write_unaligned(dimc);
-            // P2: select COLOR vs MONO from the job color mode captured in cb_begin_doc
-            // (doc+0x18: color=1, gray=0). Runtime evidence: the host renders COLOR
-            // content when code bit 0x4 is set AND a second template copy exists at
-            // +0xc0; with code 0x12 (bit2 only) + a single template it renders MONO.
-            let mono = engine_from_ctx(ctx).map(|e| e.mono_requested).unwrap_or(false);
+            // UNIVERSAL single 24bpp contone template (first u32=2, original mono
+            // .rdata 0x9bef0 layout) for BOTH color and grayscale jobs, code 0x12
+            // (0x2|0x10; bit2 passes the host &6 check, bit4 clear skips the two-template
+            // memcmp). Advertising a SINGLE contone plane makes the host deliver active
+            // 24bpp RGB contone for ALL content — including raster/PDF images. The COLOR
+            // dual-plane template (first u32=6) made the host halftone raster images to
+            // 1-bit K (active K / inactive RGB) -> solid black blocks. The wire is single
+            // contone (g12W) either way; mono jobs are grayscale-converted in send_band.
             let mut tmpl = [0u32; 44];
-            if mono {
-                // MONO/grayscale job: single contone template (first u32=2), code 0x12
-                // (0x2|0x10). bit2 passes the host &6 check; bit4 clear skips the
-                // second-template memcmp and keeps the host in grayscale rendering.
-                tmpl[..8].copy_from_slice(&[2, 1, 24, 1, 0, 1, 24, 0]);
-                (o.add(4) as *mut u32).write_unaligned(0x12);
-                ptr::copy_nonoverlapping(tmpl.as_ptr(), o.add(0x10) as *mut u32, 44);
-            } else {
-                // COLOR job: dual-plane capability template (first u32=6) written TWICE
-                // (+0x10 and +0xc0 — the 0x170 descriptor is 0x10 header + 2 x 0xB0),
-                // code 0x16 (0x2|0x4|0x10). With bits 0x2|0x4 the host memcmp's the two
-                // copies (rdi+0xb58 vs +0xc08); they must match or it is FATAL (46-byte
-                // PJL-only abort). Host renders color; QueryColor kind==6 returns
-                // dual-plane; send_band_contone composites K over RGB into single contone.
-                tmpl[..13].copy_from_slice(&[6, 1, 24, 2, 3, 2, 1, 0, 0, 0, 1, 24, 0]);
-                (o.add(4) as *mut u32).write_unaligned(0x16);
-                ptr::copy_nonoverlapping(tmpl.as_ptr(), o.add(0x10) as *mut u32, 44);
-                ptr::copy_nonoverlapping(tmpl.as_ptr(), o.add(0xc0) as *mut u32, 44);
-            }
+            tmpl[..8].copy_from_slice(&[2, 1, 24, 1, 0, 1, 24, 0]);
+            (o.add(4) as *mut u32).write_unaligned(0x12);
+            ptr::copy_nonoverlapping(tmpl.as_ptr(), o.add(0x10) as *mut u32, 44);
             *out_size = 0x170;
         }
         trace_log!(&format!(

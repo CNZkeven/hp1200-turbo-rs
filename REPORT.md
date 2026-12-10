@@ -2,14 +2,14 @@
 
 ## 修复完成与验证结果（2026-12-10）
 
-> **状态：P1/P2/P3 全部修复并安装现役，全矩阵 24/24 验证通过。** 本节为最终结论；§5.8 中"剩余攻关 / 当前结论"等段落是修复过程中的历史记录，相关未完成结论已被本节取代（RE 分析本身保留）。
+> **状态：P1/P2/P3 全部修复并安装现役；PDF/光栅图像黑块亦已修复（见下节），全矩阵 24/24 验证通过。** 本节为最终结论；§5.8 中"剩余攻关 / 当前结论"等段落是修复过程中的历史记录，相关未完成结论已被本节取代（RE 分析本身保留）。
 
 ### 三项修复
 
 | 项 | 修复内容 | 验证结果 |
 | :---: | :--- | :--- |
 | **P1** 可打印宽裁切 | `engine.rs::send_band` 结合宿主几何（`host_geometry`）与 GPD 通用设备边距裁列：每侧 `140×dpi/1200` px（140 单位 = 140/1200 英寸；A4@600 每侧 70px），A4@600 全幅 4961 → 可打印 4821。行 1:1 映射，无转置。 | 全纸张/DPI 像素精确：A4 2411/4821/9642；Letter 与 Legal 2480/4960/9920；A5 1679/3357/6713。 |
-| **P2** 彩色保真 | ① `cb_query_color` 按 kind 分支：kind==6 → 双平面 K1bpp+RGB24 描述符，kind==2 → 单 24bpp contone，忠实复刻原版 `0x38ff0`；旧实现恒回 `plane_count=1`，挂起宿主双平面管线 → 彩色被渲染为单色。② id=5 按 `cb_begin_doc` 的 `doc+0x18` 色彩模式选模板：COLOR 模板首 u32=6、code `0x16`、写 `+0x10` 与 `+0xc0` 双份（宿主 memcmp 通过）；MONO 模板首 u32=2、code `0x12`、单份。③ `send_band_contone` 将 1-bit K 合成到 RGB 输出单 contone；灰度作业在 OCM 内按亮度（`0.3R+0.6G+0.1B`）灰度化。 | A4@600 彩色输出与原版 HP 驱动 ground truth **逐像素一致**；灰度 `colored=0` 纯灰阶；24/24 无 abort。 |
+| **P2** 彩色保真 | **最终方案（2026-12-10，统一单 contone）**：id=5 对彩色/灰度作业**统一回复单 24bpp contone 模板**（首 u32=2、code `0x12`，原 mono `.rdata 0x9bef0` 布局 `[2,1,24,1,0,1,24,0]+36×0`），宿主对所有内容送 **ACTIVE 24bpp RGB contone**；线缆统一 `g12W` 单 contone，灰度作业在 `send_band_contone` 内按亮度（`0.3R+0.6G+0.1B`）灰度化（`mono_requested` 来自 `cb_begin_doc` 的 `doc+0x18`）。**中间方案（已废弃）**：曾按 kind 分支回双平面 K1bpp+RGB24 并广告 COLOR 模板（首 u32=6、code `0x16`、`+0x10`/`+0xc0` 双份 memcmp），使宿主把光栅图像半色调成 1-bit K → **黑块**；双模板 memcmp 与 K-over-RGB 合成在正常路径不再需要。 | A4@600 GDI 彩色与原版 HP ground truth **逐像素一致**；PDF/光栅图像恢复**全彩**（与原版匹配 ~99.94%，见下节）；灰度 `colored=0` 纯灰阶；24/24 无 abort。 |
 | **P3** query 协议保真 | `cb_query` 默认返回 **-2** 且不触碰 `out_size`/`out_buf`（原版 dispatch `0x3c370` → 默认 `0x3d790`）；补齐 PCL-mode 回复：id=4=`req+0x24`（4B）、id=6（8B，`out+4=u16 2`）、id=8=`{8,1,8,1}`（0x10）、id=11=`{0,0x100}`（4B）、id=18=`{req+0x14,req+0x18}`（8B）、id=19=压缩模式默认 `{1,1}`（8B）、id=20=3（4B）；id=1=`req+0x14`；id=5/15=0x170 描述符。 | P3 后全矩阵复验仍 **24/24**，无回归。 |
 
 ### 全矩阵验证 24/24
@@ -25,7 +25,7 @@
 | Legal | 2480 | 4960 | 9920 |
 | A5 | 1679 | 3357 | 6713 |
 
-### A4 @600dpi 参考用例（ground truth 逐像素一致）
+### GDI 彩色测试页 A4 @600dpi 参考用例（ground truth 逐像素一致）
 
 | 指标 | 彩色作业 | 灰度作业 | 原版 HP 彩色 |
 | :--- | :---: | :---: | :---: |
@@ -34,9 +34,41 @@
 | colored | 6,942,861 | **0** | 6,942,861 |
 | neutral_gray | 342,970 | 7,285,831 | 342,970 |
 
-> 彩色作业的 `nonwhite_total` / `colored` / `neutral_gray` 与原版 HP 驱动抓取结果完全一致（像素级同一），证明 P2 修复后的彩色路径与 K 平面合成没有引入偏差。
+> 彩色作业的 `nonwhite_total` / `colored` / `neutral_gray` 与原版 HP 驱动抓取结果完全一致（像素级同一），证明 P2 最终的单 contone 彩色路径没有引入偏差。
 
 **剩余唯一用户步骤（P0）**：物理出墨试印确认。文件级、像素级与协议级验证均已完成；纸面效果需用户经 `HP DeskJet 1200 series` 队列实际打印确认。
+
+---
+
+## PDF 图像黑块修复（2026-12-10）
+
+### 现象与根因
+
+**现象**：PDF / 光栅图像经真实 V4 管线打印时输出为**整块黑色**（无图像细节、无颜色），而 GDI 矢量纯色测试页打印正常。
+
+**根因**：Query id=5 回复中广告了 **COLOR 双平面能力模板**（平面模板首 u32=6、描述符 code `0x16`），宿主 RIP 据此把**光栅图像半色调化为 1-bit K 平面**（送带为 K 平面 `active=1` / RGB 平面 `active=0`）。OCM 随即输出黑白 1-bit 半色调 → 整块黑色。矢量纯色内容仍以 RGB contone 送达，不受影响——这正是此前纯色测试页通过、真实 PDF 图像却失败的原因。
+
+### 修复
+
+1. **统一采用通用单 24bpp contone 模板**：彩色与灰度作业的 id=5 回复均使用单 contone 描述符——平面模板首 u32=2，即原 mono `.rdata 0x9bef0` 布局 `[2,1,24,1,0,1,24,0]+36×0`，描述符 code `0x12`（`0x2|0x10`）。广告单一 contone 平面后，宿主对**所有内容（含光栅/PDF 图像）**均送 **ACTIVE 24bpp RGB contone**。
+2. **线缆格式不变**：仍为单 contone CRD `g12W`；灰度作业在 `send_band_contone` 内按亮度灰度化（`mono_requested` 来自 `cb_begin_doc` 的 `doc+0x18`）。
+3. **正常路径不再需要**：双模板 memcmp（code `0x4`）与 K-over-RGB 合成。
+4. **Query id=5 保留宿主 PREFILL 头字节**：`+0x00..+0x10`（尤其宿主预填的 `+0x02=0x07`）原样保留，只清零并重写模板区域，不再清空整个 0x170 缓冲区（原版 OCM 从不清空该缓冲区）。
+
+### 验证（真实 V4 管线 PrintToFile 抓取，未物理打印）
+
+| 用例 | colored | neutral_gray | nonwhite_total | 光栅宽 |
+| :--- | ---: | ---: | ---: | ---: |
+| 彩色图像页（渐变 + 噪声光栅，DrawImage） | 6,468,588 | 2,326,939 | 8,795,527 | 4821 |
+| 原版 HP 驱动同图像页 | 6,472,266 | 2,323,297 | 8,795,563 | 4821 |
+| 灰度图像页（Rust） | **0** | 8,795,527 | 8,795,527 | 4821 |
+| GDI 彩色测试页 A4@600（Rust） | 6,942,861 | 342,970 | 7,285,831 | 4821 |
+| GDI 彩色测试页原版 ground truth | 6,942,861 | 342,970 | 7,285,831 | 4821 |
+
+- 图像页与原版匹配约 **99.94%**（微小差异来自渲染 Y-DPI 600 vs 原版 300）；图像现为**全彩**，不再是黑块。
+- 全矩阵复验仍 **24/24**：300/600/1200 DPI × 彩色/灰度 × A4/Letter/Legal/A5，无 abort。
+- GDI 彩色测试页 A4@600 仍与原版 ground truth **逐像素一致**。
+- 单元测试 **3/3** 通过；生产无 trace DLL 已安装（SHA256 前缀 `2504d8e3`）。
 
 ---
 
@@ -161,7 +193,7 @@ USB001 (HP DeskJet 1200 series 固件，小内存 host-based PCL3GUI 热发泡�
 
 ## 5. 完整 OCM 替换：ABI 审计、三处关键修复与真实管线验证
 
-> **结论修正**：早期审计曾认为 `+0x60`/`+0x98`/`+0x08` 回调“尚未完整还原、不足以安全重写完整 OCM”。2026-12-09 经宿主反汇编 + 真实管线 trace 闭环，已**完整实现并验证**纯 Rust OCM 在现役驱动包中跑通普通打印（当日为文件级；彩色保真在 2026-12-10 P2 修复后才达成，见文首）。以下为精确 ABI 契约与修复。
+> **结论修正**：早期审计曾认为 `+0x60`/`+0x98`/`+0x08` 回调“尚未完整还原、不足以安全重写完整 OCM”。2026-12-09 经宿主反汇编 + 真实管线 trace 闭环，已**完整实现并验证**纯 Rust OCM 在现役驱动包中跑通普通打印（当日为文件级；彩色保真在 2026-12-10 P2 最终方案（统一单 contone）后达成，PDF/光栅图像黑块随后修复，见文首）。以下为精确 ABI 契约与修复。
 
 ### 5.1 宿主调用架构（`hpbxpsv431.dll`，image base `0x180000000`）
 - 管线调用 OCM 导出 `DrvPopulateFilterServices`（原 `0x3a60`）：经 `IPrintPipelinePropertyBag->vtable[3]`(+0x18 AddProperty) 写入属性 `L"MonotypeImaging_Provider"` = `VARIANT{vt=0(VT_EMPTY), punkVal=&imoProvider_impl}`。**vt=0 与原版一致**（VariantInit 后未显式写 vt）。
@@ -195,15 +227,17 @@ USB001 (HP DeskJet 1200 series 固件，小内存 host-based PCL3GUI 热发泡�
 
 ### 5.4 修复③：`Query(+0x60)` id=5 能力门控（0x170 字节描述符）
 
-> **2026-12-10 最终更新（P2/P3）**：本节记录的 2026-12-09 方案（统一广告单 contone 模板、其余 id 回空）为中间版本。最终实现按作业色彩模式选模板：彩色 COLOR（首 u32=6、code `0x16`、`+0x10`/`+0xc0` 双份），单色 MONO（首 u32=2、code `0x12`）；`cb_query_color` 按 kind 分支（6→双平面 K1bpp+RGB24，2→单 contone），修复彩色挂起；`cb_query` 默认返回 -2 并补齐精确 id 回复（P3）。详见文首"修复完成与验证结果（2026-12-10）"。
+> **2026-12-10 最终更新（P2/P3）**：本节记录的 2026-12-09 方案（统一广告单 contone 模板、其余 id 回空）在 P2 阶段一度改为按色彩模式选 COLOR/MONO 双模板（彩色首 u32=6、code `0x16`、`+0x10`/`+0xc0` 双份），但该双平面模板会让宿主把光栅图像半色调为 1-bit K 平面而打印**黑块**，**已废弃**。**最终实现恢复统一单 24bpp contone 模板**（首 u32=2、code `0x12`，即原 MONO `.rdata 0x9bef0` 布局），彩色/灰度同一模板，宿主对所有内容送 ACTIVE RGB contone；灰度在 OCM 内亮度化。Query id=5 另保留宿主 PREFILL 头字节、只重写模板区域。`cb_query` 默认返回 -2 并补齐精确 id 回复（P3）。详见文首"PDF 图像黑块修复（2026-12-10）"。
 
 宿主带循环（`0xdeaXX–0xdfXXX`）经 session slot25 Query wrapper 调 `cb_query`。**id=5 调用点 `0xe4d58`**：query_id=5、in_size=`0x68`(104=sizeof ImoBand)、out_buf=`devOCM+0xb48`。**结果校验 `0xe4e0d–0xe4e90`**：`status!=0`→abort；`result+0x08<=0`→abort(`0xe4e24`)；`+0x0c<=0`→abort；`(result+0x04 & 6)==0`→abort；`+0x10/+0x14/+0x18` 须等于宿主请求参数、`+0x1c` 计数与 `+0x20` 数组须 memcmp 匹配。abort 目标 `0xe5945` → Win32 87 → `E_FAIL`。
 
-原版 handler `0x3cd0b`（dispatcher `0x3c370`，跳转表 `0x3d7b8`，id=15 同案）：要求 `in_size>=0x68`(否则 -4)、`*out_size>=0x170`(否则 -5)，写 **0x170 字节直接描述符**、`*out_size=0x170`(`0x3d219`)、rc=0。布局：`+0` 页面方向（当时记为 1=mono/2=color；后续实证为 **1=纵向/2=横向**，彩色由模板首 u32 与 QueryColor 承载，见文首）、`+1` dual flag、`+4` code 位掩码（无条件 `|0x2`，能力 `|0x18`/`|0x10`）、`+8/+c` dims（receiver 几何 `0x2c6a0`）、`+0x10..+0xc0` **176 字节平面模板**（`rep movsb`，color `.rdata 0x9bfa0`、mono `0x9bef0`），`+0xc0..+0x170` 不写（宿主零初始化，`0x3d1da` 测 `+0xc0==0`）。
+原版 handler `0x3cd0b`（dispatcher `0x3c370`，跳转表 `0x3d7b8`，id=15 同案）：要求 `in_size>=0x68`(否则 -4)、`*out_size>=0x170`(否则 -5)，写 **0x170 字节直接描述符**、`*out_size=0x170`(`0x3d219`)、rc=0。布局：`+0` 页面方向（当时记为 1=mono/2=color；后续实证为 **1=纵向/2=横向**；原版经模板首 u32 与 QueryColor 区分色彩，最终 Rust 实现统一单 contone，见文首）、`+1` dual flag、`+4` code 位掩码（无条件 `|0x2`，能力 `|0x18`/`|0x10`）、`+8/+c` dims（receiver 几何 `0x2c6a0`）、`+0x10..+0xc0` **176 字节平面模板**（`rep movsb`，color `.rdata 0x9bfa0`、mono `0x9bef0`），`+0xc0..+0x170` 不写（宿主零初始化，`0x3d1da` 测 `+0xc0==0`）。
 
 模板常量（44×u32=0xb0）：
 - **COLOR** `0x9bfa0`：`[6,1,24,2,3,2,1,0,0,0,1,24] + 32×0`
 - **MONO** `0x9bef0`：`[2,1,24,1,0,1,24,0] + 36×0`
+
+> **最终选择（2026-12-10）**：Rust OCM 对彩色与灰度作业**统一使用 MONO 单 contone 模板**（`0x9bef0` 布局、首 u32=2、code `0x12`）；COLOR 双平面模板（`0x9bfa0`、首 u32=6、code `0x16`）为已废弃的中间方案——它会使宿主把光栅图像半色调成 1-bit K，导致整块黑色（见文首"PDF 图像黑块修复"）。
 
 其余 id：1(`0x3d224`,u32 config,*out_size=4)、4(`0x3d411`,u32=ctx+0x24=0x7e0a5,*out_size=4) 有真实 handler 但宿主容忍空；2/3/12/23→default `0x3d790`(返回 -2 unsupported，不写、不动 out_size)，宿主亦容忍。**唯 id=5 是硬门控**。
 
@@ -211,7 +245,7 @@ USB001 (HP DeskJet 1200 series 固件，小内存 host-based PCL3GUI 热发泡�
 
 **根因发现与中间修复（2026-12-09 实测；最终方案见文首）**：id=5 描述符决定宿主送带格式。**双平面 K1bpp+RGB24 描述符仅在 600dpi 彩色有效**；单色（任意 dpi）与 1200dpi（任意模式）下宿主送来 `planes[].active=0` 的空白带 → 引擎跳过 → 0 输出 → 管线 `E_FAIL 0x80004005`（PrintService 824）。查询期**无法区分彩色/单色**（宿主请求 selector/depth/devOCM+130/+1b8/+164、ctx+904/+a8c 两者完全相同；原版 is_mono `0x3fbf0` 字符串比较与 mode getter `0x39bd0` 读 ctx+904，但宿主不写 Rust ctx+904）。
 
-**2026-12-09 中间方案：对所有 dpi/模式统一广告单 24bpp contone 平面**（kind=2、dual=0、code=`0x2|0x10`=0x12、模板 `[2,1,24,1,0,1,24,0]+36×0`，即原 mono `.rdata 0x9bef0` 布局 count=1）。宿主遂对全部情形送来 **ACTIVE 单 contone 光栅**（把半色调推迟给 OCM），OCM 自行分离 K+RGB（彩色）或灰度半色调（单色）。id=5 门控为 mode-agnostic（host-mono-abi），对单色返回 color 模板不会 abort；memcmp 校验的是 OCM 自身首页配置的页间一致性。（2026-12-10 P2 已改为按色彩模式选 COLOR/MONO 模板，见文首。）
+**2026-12-09 方案：对所有 dpi/模式统一广告单 24bpp contone 平面**（kind=2、dual=0、code=`0x2|0x10`=0x12、模板 `[2,1,24,1,0,1,24,0]+36×0`，即原 mono `.rdata 0x9bef0` 布局 count=1）。宿主遂对全部情形送来 **ACTIVE 单 contone 光栅**（把半色调推迟给 OCM）。id=5 门控为 mode-agnostic（host-mono-abi），不会 abort；memcmp 校验的是 OCM 自身首页配置的页间一致性。此方案在 P2 阶段一度被双模板方案取代；双模板导致光栅图像被宿主半色调成 1-bit K 而打印**黑块**，**最终于 2026-12-10 回归本方案**作为最终实现（彩色/灰度统一单 contone，灰度在 OCM 内亮度化），见文首"PDF 图像黑块修复（2026-12-10）"。
 
 **DPI 修复**：描述符 `+0x08` 是 **DPI 而非像素宽**（宿主按 `+0x08 × 页英寸 11.693` 算带宽：写 600→7016，曾误写像素宽 7015→宿主算出 82026 垃圾光栅，已纠正）。真实 DPI 须从 Query 请求 `+0x08` 捕获到 `eng.request_dpi` 用于 `BeginPage`——`ctx+0x004/+0x008` 是 Rust `ImoCtx::new` 自设的 600，宿主从不覆写，否则 1200dpi 流被误声明 600（打印放大 2×）。页面主尺寸（1/1000 英寸）在请求 `+0x10`=11693、`+0x14`=8268；全幅像素宽 = `11693×dpi/1000`（300→3508、600→7016、1200→14032）。（P1 修复后最终为可打印宽 2411/4821/9642，见文首。）
 
@@ -235,7 +269,7 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 
 ### 5.6 全 DPI × 彩色/黑白 × 纸张矩阵验证（2026-12-09·文件级）
 
-> **2026-12-10 注**：本表为 2026-12-09 文件级记录，光栅宽 7016/14032 等为宿主未裁切的全幅宽度；P1 修复后为可打印宽（A4 2411/4821/9642，Letter/Legal 2480/4960/9920，A5 1679/3357/6713）。当时彩色/灰度走同一单 contone 路径；P2 修复后彩色保真、灰度纯灰阶。最终 24/24 结果见文首。
+> **2026-12-10 注**：本表为 2026-12-09 文件级记录，光栅宽 7016/14032 等为宿主未裁切的全幅宽度；P1 修复后为可打印宽（A4 2411/4821/9642，Letter/Legal 2480/4960/9920，A5 1679/3357/6713）。当时彩色/灰度走同一单 contone 路径；P2 中间版曾改双模板（导致图像黑块），最终回归单 contone 并实现彩色保真、灰度纯灰阶（见文首"PDF 图像黑块修复"）。最终 24/24 结果见文首。
 
 2026-12-09 生产 DLL（**295,424 B**，SHA256 `d02dee1851528fde7787de2ec86c8d57db31c9b967b8b17c1ab52a1e0e52635f`，无 trace）覆盖安装后，宿主 `printfilterpipelinesvc` 实机加载现役包内 Rust `hpygiddrv31.dll`（模块轮询 HIT 确认）。逐组合文件试印（`scripts\test_grayscale_1200.ps1`，per-job DEVMODE 控 DPI/Color/PaperSize，不耗纸、不改队列默认），全部 **exit 0、打印处理器 `0x0`、声明 DPI 正确、无 PrintService 824**：
 
@@ -261,7 +295,7 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 
 | 加固项 | 修复 |
 | :--- | :--- |
-| 通用单 contone 描述符（2026-12-09） | 取代硬编码 color 双平面，全 dpi/模式获 ACTIVE 光栅（§5.4 根因）；2026-12-10 P2 改为按色彩模式选 COLOR/MONO 模板 |
+| 通用单 contone 描述符（2026-12-09，2026-12-10 最终保留） | 取代硬编码 color 双平面，全 dpi/模式获 ACTIVE 光栅（§5.4 根因）；P2 中间版曾改为按色彩模式选 COLOR/MONO 模板，因光栅图像黑块废弃，最终回归单 contone（首 u32=2、code `0x12`） |
 | 真实 DPI 捕获 | Query 请求 `+0x08` → `eng.request_dpi`，修正 1200dpi 误声明 600 |
 | 带宽度变化重建守卫 | 同页不等宽条带触发 cm9/cm10/scratch 按新宽重建，杜绝行切片越界（`panic="abort"` 杀宿主） |
 | 平面按类型/bpp 分派 + 回退 | 不按槽位盲取；`active=0` 但像素有效的 contone 带亦正确选取 |
@@ -269,11 +303,11 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 | `ImoInitializeEx` 容量校验前置 | 先验 `cb_size>=0x118` 再读 `+0x110`，杜绝短宿主块越界读 |
 | 动态纸张尺寸命令 | PageDesc 主尺寸查表发 `ESC&l#A`（A4/Letter/Legal/A5/Executive，默认 A4） |
 
-> **2026-12-10 追加（均已验证）**：P1 可打印宽裁切（`send_band`，每侧 `140×dpi/1200` px）；P2 彩色保真（`cb_query_color` 按 kind 分支 + id=5 按 `doc+0x18` 选 COLOR/MONO 模板 + K/RGB 合成单 contone + 灰度亮度化）；P3 query 协议保真（默认 -2 + 精确 id 回复）。全矩阵 24/24，见文首。
+> **2026-12-10 追加（均已验证）**：P1 可打印宽裁切（`send_band`，每侧 `140×dpi/1200` px）；P2 彩色保真最终方案（id=5 统一单 24bpp contone 模板，首 u32=2、code `0x12`，宿主对所有内容送 ACTIVE RGB contone；灰度在 OCM 内亮度化）；P3 query 协议保真（默认 -2 + 精确 id 回复）。**PDF/光栅图像黑块随后修复**——双模板中间方案废弃，回归单 contone 并保留宿主 PREFILL 头字节（见文首"PDF 图像黑块修复（2026-12-10）"）。全矩阵 24/24，见文首。
 
 ### 5.8 空白打印根因与修复（2026-12-10·物理连接后实测）
 
-> **2026-12-10 最终状态更新**：本节 4 项空白根因修复（纵向单 contone、FF 弹出、原版页面设置、两个 `*o5W`）均已保留并生效；下方"剩余攻关（彩色保真 + 精确可打印宽 4821）"与"当前结论"为当日中间状态，P1/P2/P3 已于同日完成并经 24/24 矩阵验证，详见文首"修复完成与验证结果（2026-12-10）"。
+> **2026-12-10 最终状态更新**：本节 4 项空白根因修复（纵向单 contone、FF 弹出、原版页面设置、两个 `*o5W`）均已保留并生效；下方"剩余攻关（彩色保真 + 精确可打印宽 4821）"与"当前结论"为当日中间状态，P1/P2/P3 与 PDF 图像黑块修复已于同日完成并经 24/24 矩阵验证，详见文首"修复完成与验证结果（2026-12-10）"与"PDF 图像黑块修复（2026-12-10）"。
 
 **关键教训：文件试印 `exit 0` / 打印处理器 `0x0` ≠ 物理出墨。** §5.6 的全矩阵"验证"只证明文件级 PCL3GUI 合法、处理器成功返回；打印机物理连接后实测**纸面全白**。把原版 HP OCM（从 PCC cab `hpygid31_v4.inf_amd64_f2dde855107a5815.cab` 用 `expand -F:*` 还原，SHA `1d03de38…`）与 Rust OCM 分别覆盖安装、对同一测试页 `PrintToFile` 抓取字节流逐命令对比，定位出 4 个致命差异：
 
@@ -306,7 +340,7 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 
 **当时结论（已被 2026-12-10 修复取代）**：kind=1 已让宿主送**纵向 4961 宽**带（短边全幅），距原版 4821 仅差**可打印裁切**（去左右各~70px 边距）；彩色需还原 `receiver+0x914` 设置 + 模板协同。当时正在向子代理索取完整转置/裁切算法、rect 布局与彩色 setter 配方。
 
-> **最终解决（2026-12-10）**：P2 的根因并非 `receiver+0x914`，而是 `cb_query_color` 忽略 kind 恒回单平面，导致宿主双平面管线挂起；修复后 kind==6 返双平面，id=5 按 `doc+0x18` 选 COLOR/MONO 模板，`send_band_contone` 合成单 contone，彩色与原版 ground truth 逐像素一致。P1 未依赖 StartBlock rect，而是在 `send_band` 以 GPD 通用边距 `140/1200"` 每侧裁列，A4@600 4961→4821，全纸张/DPI 像素精确。P3 query 保真同步落地。全矩阵 24/24 通过（文首）；物理出墨（P0）仍待用户试印确认。
+> **最终解决（2026-12-10）**：彩色链路的正确终点是**统一单 24bpp contone**——早期 `cb_query_color` 忽略 kind 恒回单平面会挂起宿主双平面管线；P2 中间版改按 kind 分支并广告 COLOR 双平面模板（首 u32=6、code `0x16`），虽使 GDI 纯色测试页通过，却让宿主把光栅图像半色调为 1-bit K 平面而打印**黑块**，故废弃。最终 id=5 对彩色/灰度统一回复单 contone 模板（首 u32=2、code `0x12`），宿主对所有内容送 ACTIVE RGB contone，`send_band_contone` 直接输出单 contone、灰度按亮度化；彩色与原版 ground truth 逐像素一致，PDF/光栅图像恢复全彩。P1 未依赖 StartBlock rect，而是在 `send_band` 以 GPD 通用边距 `140/1200"` 每侧裁列，A4@600 4961→4821，全纸张/DPI 像素精确。P3 query 保真同步落地。全矩阵 24/24 通过（文首）；物理出墨（P0）仍待用户试印确认。
 
 ---
 
@@ -338,8 +372,8 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 | 高 | 带宽度变化未重建编码器/scratch | 同页不等宽条带 | **已修复**：`ensure_raster_started` 检测 `w!=page_width` 即重建 cm9/cm10+resize scratch/gray_buf |
 | 高 | 平面按槽位而非类型分派 | K 在 planes[1]/RGB 在 planes[0] | **已修复**：按 `active`+`plane_type`/`bpp` 分类，含 `active=0` 有效 contone 回退 |
 | 高 | 平面几何/stride 未校验 | plane 小于 band、stride<row_bytes | **部分加固**：stride `.max(row_bytes)` 防零/负；宿主标准几何一致，矩阵未触发越界 |
-| 高 | 硬编码 color 双平面描述符 | 单色/1200dpi 空白带→0 输出→824 | **已修复**：按色彩模式选 COLOR/MONO 模板；K/RGB 合成单 contone（文首） |
-| 高 | 彩色被渲染为单色 / 双平面挂起 | `cb_query_color` 忽略 kind 恒回 `plane_count=1` | **已修复**：按 kind 分支（6→双平面 K1bpp+RGB24，2→单 contone）；id=5 按 `doc+0x18` 选 COLOR/MONO 模板；K 合成单 contone；灰度亮度化（文首） |
+| 高 | 硬编码 color 双平面描述符 | 单色/1200dpi 空白带→0 输出→824 | **已修复**：统一单 24bpp contone 模板（首 u32=2、code `0x12`），全模式获 ACTIVE 光栅（文首） |
+| 高 | 彩色被渲染为单色 / 双平面挂起 / 光栅图像黑块 | `cb_query_color` 忽略 kind 恒回 `plane_count=1`；或广告双平面模板使宿主把图像半色调为 1-bit K | **已修复**：id=5 统一单 contone 模板，宿主对所有内容送 ACTIVE RGB contone；灰度在 OCM 内亮度化；双平面中间方案已废弃（文首"PDF 图像黑块修复"） |
 | 高 | DPI 误声明 600 | 1200dpi 放大 2× | **已修复**：Query `+0x08`→`request_dpi` |
 | 高 | 硬编码 A4 纸张命令 | Legal 14" 被 A4 页长裁切 | **已修复**：PageDesc 主尺寸动态查表 `ESC&l#A` |
 | 中 | trace 参数急切求值 | 生产热路径死堆分配 + `+0x110` 容量校验前越界读 | **已修复**：`trace_log!` 宏整体编译消除；`cb_size` 校验前置 |
@@ -349,7 +383,7 @@ cb_end_page rc=0 → cb_end_job_cleanup rc=0   （无 cb_abort）
 | 中 | 超大尺寸分配 abort | w/h 接近 i32::MAX | **剩余**：64 位下 A4@1200 `w*h*3`≈10.7M 无溢出；建议显式尺寸上限 |
 | 低 | 全局 write-fn 跨作业残留 | 多管线/直接 ImoInitialize | **剩余**：引擎构造时捕获自有 write_fn 副本；顺序单管线下安全 |
 
-**模式边界（2026-12-10 最终）**：`cb_query id=5` 按作业色彩模式选择 COLOR/MONO 模板；彩色作业经 `cb_query_color` 的 kind==6 双平面（K1bpp+RGB24）协商，`send_band_contone` 合成为原版 `g12W` 单 24bpp contone；灰度作业经 OCM 内亮度灰度化，输出 `colored=0`。全矩阵 24/24 通过（文首）。宿主 `SendBand` 受 `devOCM+0x1a0` 模式门控（mode==2 走备用委托），`BandProc(+0x100)`/`BandProcEx(+0x140)` 为独立编码路径——Rust `cb_band_proc` 回单平面描述符、`cb_band_proc_ex` 回 `-10`（宿主容忍并回退 `SendBand`），普通打印不走这些路径。纯 K-only CM9 路径（`send_band_mono`）仍保留，当前灰度走单 contone 亮度化。
+**模式边界（2026-12-10 最终）**：`cb_query id=5` 对彩色与灰度作业统一回复**单 24bpp contone** 模板（首 u32=2、code `0x12`），宿主对所有内容（含光栅/PDF 图像）送 ACTIVE RGB contone；`send_band_contone` 直接输出原版 `g12W` 单 24bpp contone，灰度作业在 OCM 内亮度灰度化，输出 `colored=0`。双平面模板（首 u32=6、code `0x16`）与双份 memcmp 中间方案已废弃。全矩阵 24/24 通过（文首）。宿主 `SendBand` 受 `devOCM+0x1a0` 模式门控（mode==2 走备用委托），`BandProc(+0x100)`/`BandProcEx(+0x140)` 为独立编码路径——Rust `cb_band_proc` 回单平面描述符、`cb_band_proc_ex` 回 `-10`（宿主容忍并回退 `SendBand`），普通打印不走这些路径。纯 K-only CM9 路径（`send_band_mono`）仍保留，当前灰度走单 contone 亮度化。
 
 ---
 
