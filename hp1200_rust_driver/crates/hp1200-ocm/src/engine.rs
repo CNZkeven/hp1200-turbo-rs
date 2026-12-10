@@ -15,7 +15,7 @@ use hp1200_core::ernie::ernie_smooth_image;
 use hp1200_core::imx::{halftone_bayer_row, rgb24_to_gray_row, split_k_and_rgb_row};
 use hp1200_core::pcl3gui::{build_crd_format6, ColorMode, PrintQuality};
 
-use crate::abi::{ImoBand, ImxJobDataWriteFn, IMO_ERR_GENERIC, IMO_OK};
+use crate::abi::{ImoBand, ImxJobDataWriteFn, PlaneDesc, IMO_ERR_GENERIC, IMO_OK};
 
 const USB_CHUNK_SIZE: usize = 16 * 1024;
 
@@ -116,6 +116,28 @@ impl OcmEngine {
         }
     }
 
+    /// Read the host-populated receiver geometry at devOCM+0x670 (original OCM
+    /// geometry getter 0x2c6a0 returns [devOCM+0x670]; handler writes geometry[0]
+    /// to descriptor +0x08 and geometry[1] to +0x0c). geometry[0]=DPI,
+    /// geometry[1]=printable page width in 1/1000 inch. The host computes
+    /// band_width = desc+0x08 * desc+0x0c / 1000, so this yields the correct
+    /// PORTRAIT printable width (e.g. 4821 @600 A4) instead of the long edge.
+    pub(crate) fn host_geometry(&self) -> Option<(u32, u32)> {
+        if self.dev_ocm.is_null() {
+            return None;
+        }
+        unsafe {
+            let gptr = *((self.dev_ocm as *const u8).add(0x670) as *const *const u8);
+            if gptr.is_null() {
+                return None;
+            }
+            Some((
+                (gptr as *const u32).read_unaligned(),
+                (gptr.add(4) as *const u32).read_unaligned(),
+            ))
+        }
+    }
+
     fn emit(&mut self, data: &[u8]) -> i32 {
         self.out_buf.extend_from_slice(data);
         while self.out_buf.len() >= USB_CHUNK_SIZE {
@@ -187,11 +209,11 @@ impl OcmEngine {
         self.page_size_y = height.min(u32::MAX as usize) as u32;
         self.dpi_x = if dpi_x > 0 { dpi_x } else { 600 };
         self.dpi_y = if dpi_y > 0 { dpi_y } else { 600 };
-        self.color_mode = if mono {
-            ColorMode::MonoBlackOnly
-        } else {
-            ColorMode::ColorDualPlane
-        };
+        // The original HP DeskJet 1200 OCM emits a SINGLE 24bpp contone plane (CM10)
+        // for both color and grayscale pages and lets the printer halftone/separate.
+        // Match that exactly: dual-plane K+RGB (CRD g20W) is not what this firmware uses.
+        let _ = mono;
+        self.color_mode = ColorMode::SingleContone;
         self.current_y = 0;
         self.pending_y_skip = 0;
         self.cm9 = None;
@@ -209,7 +231,7 @@ impl OcmEngine {
                 let k_bytes = (w + 7) / 8;
                 self.cm9 = Some(Cm9Encoder::new(k_bytes));
                 self.scratch_k.resize(k_bytes, 0);
-                if self.color_mode == ColorMode::ColorDualPlane {
+                if matches!(self.color_mode, ColorMode::ColorDualPlane | ColorMode::SingleContone) {
                     self.cm10 = Some(Cm10Encoder::new(w));
                     self.scratch_rgb.resize(w * 3, 0xFF);
                 } else {
@@ -223,7 +245,7 @@ impl OcmEngine {
 
         let k_bytes = (w + 7) / 8;
         self.cm9 = Some(Cm9Encoder::new(k_bytes));
-        if self.color_mode == ColorMode::ColorDualPlane {
+        if matches!(self.color_mode, ColorMode::ColorDualPlane | ColorMode::SingleContone) {
             self.cm10 = Some(Cm10Encoder::new(w));
             self.scratch_rgb.resize(w * 3, 0xFF);
         } else {
@@ -232,19 +254,36 @@ impl OcmEngine {
         }
         self.scratch_k.resize(k_bytes, 0);
 
-        // Emit page setup + CRD Format 6 + Start Raster Graphics
-        let mut hdr = Vec::with_capacity(128);
+        // Page setup reproducing the ORIGINAL HP OCM ground-truth byte sequence
+        // (captured from orig_color.pcl3 / diag_orig_600c.pcl3, identical for color
+        // and grayscale):
+        //   E | &l0S | &l1H | *o5W[0D 03 00 03 EC] | *o#M | &l#A | &l0M |
+        //   *o5W[0B 01 00 00 00] | &u#D | *t#R | CRD | *r#S | &l-2H | *r1A | *p0Y
+        // The two *o5W config payloads are device-fixed (same for mono/color) and
+        // were previously OMITTED by Rust; the printer needs them to accept raster.
+        let mut hdr = Vec::with_capacity(192);
+        hdr.extend_from_slice(b"\x1bE");      // PCL reset
+        hdr.extend_from_slice(b"\x1b&l0S");   // duplex: simplex
+        hdr.extend_from_slice(b"\x1b&l1H");   // paper source: tray 1
+        hdr.extend_from_slice(b"\x1b*o5W\x0d\x03\x00\x03\xec"); // HP config payload 1
+        let _ = write!(hdr, "\x1b*o{}M", self.quality.pcl_code()); // print quality
         let paper = pcl_paper_code(self.page_size_x, self.page_size_y);
-        let _ = write!(hdr, "\x1b&l{}A", paper); // dynamic paper size (default A4)
-        let _ = write!(hdr, "\x1b&l0M");  // Plain paper
+        let _ = write!(hdr, "\x1b&l{}A", paper); // paper size (default A4=26)
+        hdr.extend_from_slice(b"\x1b&l0M");   // media: plain
+        hdr.extend_from_slice(b"\x1b*o5W\x0b\x01\x00\x00\x00"); // HP config payload 2
         let _ = write!(hdr, "\x1b&u{}D", self.dpi_x);
         let _ = write!(hdr, "\x1b*t{}R", self.dpi_x);
-        let _ = write!(hdr, "\x1b*o{}M", self.quality.pcl_code());
         let crd = build_crd_format6(self.dpi_x, self.dpi_y, self.color_mode);
         let _ = write!(hdr, "\x1b*g{}W", crd.len());
         hdr.extend_from_slice(&crd);
         let _ = write!(hdr, "\x1b*r{}S", w);
-        hdr.extend_from_slice(b"\x1b*r1A");
+        hdr.extend_from_slice(b"\x1b&l-2H");  // page setup (before start raster)
+        hdr.extend_from_slice(b"\x1b*r1A");   // start raster graphics
+        // Cursor at page top (Y=0). Vertical positioning (top margin + band gaps) is
+        // carried entirely by the raster *b#Y skips. The original splits this as
+        // *p0Y+*b220Y (color) or *p242Y+*b30Y (gray) -- the TOTAL is what matters; a
+        // fixed *p242Y here double-counted the first band's Y offset. Use *p0Y.
+        hdr.extend_from_slice(b"\x1b*p0Y");
         self.emit(&hdr)
     }
 
@@ -261,13 +300,34 @@ impl OcmEngine {
         }
         let w = band.width as usize;
         let h = band.height as usize;
-        let rc = self.ensure_raster_started(w);
+        // P1 printable-width crop (待修事项.md §2/P1 + GPD hpdj_1200_v4.gpd): every
+        // paper has *PrintableOrigin PAIR(140,140) and *PrintableArea width =
+        // PageDimensions width - 280 (twips = 1/1200"). The host delivers FULL-page
+        // bands (4961 px @600 A4; runtime StartBlock rect confirmed x0=0,x1=4961),
+        // so crop 140*dpi/1200 px off EACH side -> printable 4821 @600 A4. Rows map
+        // 1:1 (kind=1 portrait, no transpose). Guard: only crop when the band is the
+        // full page width, so a host that already delivers printable-width bands
+        // (after correct capability replies) is never double-cropped.
+        let full_w = ((self.page_size_x as u64 * self.dpi_x as u64 + 500) / 1000) as usize;
+        let margin = (140 * self.dpi_x as usize) / 1200;
+        let (crop_x0, crop_w) = if self.color_mode == ColorMode::SingleContone
+            && w + 2 >= full_w
+            && w > 2 * margin
+        {
+            (margin, w - 2 * margin)
+        } else {
+            (0, w)
+        };
+        let rc = self.ensure_raster_started(crop_w);
         if rc != IMO_OK {
             return rc;
         }
 
         // Mono/grayscale: host delivers ONE 24bpp contone plane; grayscale-convert +
         // halftone to 1-bit K ourselves, single-plane CM9 'W' (no RGB/CM10/ERNIE).
+        if self.color_mode == ColorMode::SingleContone {
+            return self.send_band_contone(band, crop_w, h, crop_x0);
+        }
         if self.color_mode == ColorMode::MonoBlackOnly {
             return self.send_band_mono(band, w, h);
         }
@@ -306,7 +366,7 @@ impl OcmEngine {
 
         // Optional ERNIE 4x4 pre-smoothing on full RGB24 band (huge wire-size win for photos)
         let use_ernie = self.ernie_threshold > 0
-            && self.color_mode == ColorMode::ColorDualPlane
+            && matches!(self.color_mode, ColorMode::ColorDualPlane | ColorMode::SingleContone)
             && rgb_plane.is_some()
             && h >= 4;
 
@@ -405,7 +465,7 @@ impl OcmEngine {
             }
 
             // Emit Plane 0 (K via CM9): ESC*b{n}V (dual-plane) or ESC*b{n}W (mono)
-            let k_suffix = if self.color_mode == ColorMode::ColorDualPlane { b'V' } else { b'W' };
+            let k_suffix = if matches!(self.color_mode, ColorMode::ColorDualPlane | ColorMode::SingleContone) { b'V' } else { b'W' };
             let k_len = match self.cm9.as_mut().unwrap().encode_row(&self.scratch_k[..k_bytes]) {
                 Cm9RowResult::AllZeroUnchanged | Cm9RowResult::IdenticalToSeed => 0,
                 Cm9RowResult::Compressed(n) => n,
@@ -425,7 +485,7 @@ impl OcmEngine {
             }
 
             // Emit Plane 1 (RGB via CM10): ESC*b{n}W
-            if self.color_mode == ColorMode::ColorDualPlane {
+            if matches!(self.color_mode, ColorMode::ColorDualPlane | ColorMode::SingleContone) {
                 let rgb_len = match self.cm10.as_mut().unwrap().encode_row(&self.scratch_rgb[..w * 3]) {
                     Cm10RowResult::AllWhiteUnchanged | Cm10RowResult::IdenticalToSeed => 0,
                     Cm10RowResult::Compressed(n) => n,
@@ -449,6 +509,126 @@ impl OcmEngine {
             self.current_y += 1;
         }
 
+        self.bands_processed += 1;
+        IMO_OK
+    }
+
+    /// Single 24bpp contone plane (CM10) — the original HP DeskJet 1200 wire format.
+    /// The host delivers ONE active contone plane; CM10-encode each row and send
+    /// `ESC*b#W` (zero-length for white rows). The printer halftones/separates color.
+    fn send_band_contone(&mut self, band: &ImoBand, w: usize, h: usize, x0: usize) -> i32 {
+        // With the COLOR template the host delivers DUAL planes: a 1-bit K plane
+        // (plane_type 3) carrying black text/ink and a 24bpp RGB contone plane carrying
+        // color. The original wire is SINGLE contone, so composite K over RGB: a pixel
+        // whose K bit is set becomes black, otherwise keep the RGB value. Ground truth
+        // orig_color.pcl3 carries BOTH colored pixels and neutral gray/black text. With
+        // the MONO template the host delivers a single 24bpp (or 8bpp gray) plane.
+        let mut rgb_plane: Option<PlaneDesc> = None;
+        let mut k_plane: Option<PlaneDesc> = None;
+        for p in band.planes.iter() {
+            if p.pixels.is_null() {
+                continue;
+            }
+            if p.bpp == 1 || p.plane_type == 3 {
+                if k_plane.is_none() {
+                    k_plane = Some(*p);
+                }
+            } else if rgb_plane.is_none() {
+                rgb_plane = Some(*p);
+            }
+        }
+        let plane = match rgb_plane.or(k_plane) {
+            Some(p) => p,
+            None => return IMO_OK,
+        };
+        // P1: `w` is the cropped printable width and `x0` the left crop column.
+        // Source rows carry the full band width; read columns [x0, x0+w).
+        let stride24 = (plane.stride as usize).max((x0 + w) * 3);
+        let stride8 = (plane.stride as usize).max(x0 + w);
+        let k_row_bytes = (x0 + w + 7) / 8;
+        let k_stride = k_plane.map(|kp| (kp.stride as usize).max(k_row_bytes));
+        if band.y > self.current_y {
+            self.pending_y_skip += (band.y - self.current_y) as usize;
+            self.current_y = band.y;
+        }
+        let mut cmd_hdr = Vec::with_capacity(32);
+        for row in 0..h {
+            if plane.bpp == 8 {
+                let gsrc = unsafe { slice::from_raw_parts(plane.pixels.add(row * stride8 + x0), w) };
+                for x in 0..w {
+                    let v = gsrc[x];
+                    self.scratch_rgb[x * 3] = v;
+                    self.scratch_rgb[x * 3 + 1] = v;
+                    self.scratch_rgb[x * 3 + 2] = v;
+                }
+            } else if plane.bpp == 24 {
+                let src = unsafe { slice::from_raw_parts(plane.pixels.add(row * stride24 + x0 * 3), w * 3) };
+                self.scratch_rgb[..w * 3].copy_from_slice(src);
+            } else {
+                // Only a K plane is present: start from white, then overlay K below.
+                self.scratch_rgb[..w * 3].fill(0xFF);
+            }
+            // Composite the 1-bit K plane over the contone: set K-inked pixels to black.
+            if let Some(kp) = k_plane {
+                let ks = k_stride.unwrap();
+                let ksrc = unsafe { slice::from_raw_parts(kp.pixels.add(row * ks), k_row_bytes) };
+                for x in 0..w {
+                    let sx = x0 + x;
+                    if ksrc[sx >> 3] & (0x80 >> (sx & 7)) != 0 {
+                        self.scratch_rgb[x * 3] = 0;
+                        self.scratch_rgb[x * 3 + 1] = 0;
+                        self.scratch_rgb[x * 3 + 2] = 0;
+                    }
+                }
+            }
+            // MONO/grayscale job: the host may still deliver color contone content (the
+            // PCL3GUI RIP renders per the page content, not the job color mode), so a
+            // mono job must be grayscale-converted here to print gray. Luminance weights
+            // approx ITU-R BT.601 (0.3R + 0.6G + 0.1B). K-inked pixels stay black (0).
+            if self.mono_requested {
+                for x in 0..w {
+                    let o = x * 3;
+                    let r = self.scratch_rgb[o] as u32;
+                    let g = self.scratch_rgb[o + 1] as u32;
+                    let b = self.scratch_rgb[o + 2] as u32;
+                    let y = ((r * 3 + g * 6 + b) / 10) as u8;
+                    self.scratch_rgb[o] = y;
+                    self.scratch_rgb[o + 1] = y;
+                    self.scratch_rgb[o + 2] = y;
+                }
+            }
+            if self.pending_y_skip > 0 {
+                cmd_hdr.clear();
+                let _ = write!(cmd_hdr, "\x1b*b{}Y", self.pending_y_skip);
+                let rc = self.emit(&cmd_hdr);
+                if rc != IMO_OK {
+                    return rc;
+                }
+                if let Some(cm10) = self.cm10.as_mut() {
+                    cm10.reset_seed();
+                }
+                self.pending_y_skip = 0;
+            }
+            let rgb_len = match self.cm10.as_mut().unwrap().encode_row(&self.scratch_rgb[..w * 3]) {
+                Cm10RowResult::AllWhiteUnchanged | Cm10RowResult::IdenticalToSeed => 0,
+                Cm10RowResult::Compressed(n) => n,
+            };
+            cmd_hdr.clear();
+            let _ = write!(cmd_hdr, "\x1b*b{}W", rgb_len);
+            let rc = self.emit(&cmd_hdr);
+            if rc != IMO_OK {
+                return rc;
+            }
+            if rgb_len > 0 {
+                let data = self.cm10.as_ref().unwrap().output().to_vec();
+                let rc = self.emit(&data);
+                if rc != IMO_OK {
+                    return rc;
+                }
+            }
+            self.rows_emitted += 1;
+            self.current_y += 1;
+        }
         self.bands_processed += 1;
         IMO_OK
     }
@@ -559,7 +739,11 @@ impl OcmEngine {
         self.page_started = false;
         if self.raster_started {
             self.raster_started = false;
-            let rc = self.emit(b"\x1b*rC\x1b&l-2H");
+            // Original page end (ground truth): zero-length ESC*b0V + ESC*b0W flush
+            // rows terminate the raster plane sequence, then End Raster (ESC*rC) +
+            // Form Feed (0x0C eject) + ESC E (reset). The previous ESC&l-2H here was
+            // WRONG (&l-2H is page-setup, not eject); without FF the page never imaged.
+            let rc = self.emit(b"\x1b*b0V\x1b*b0W\x1b*rC\x0c\x1bE");
             if rc != IMO_OK {
                 return rc;
             }

@@ -404,6 +404,35 @@ mod tests {
         let dec_mono = verify_and_decode_pcl3gui(&stream_mono).expect("PCL3GUI mono stream invalid");
         assert_eq!(dec_mono.planes, 1);
         assert_eq!(dec_mono.dpi_x, 300);
+
+        // 3. Single contone — the ORIGINAL HP DeskJet 1200 format: ONE CM10 24bpp
+        //    plane for color AND grayscale; the printer halftones/separates. This is
+        //    the blank-print fix: dual-plane K+RGB (CRD g20W) is not what firmware uses.
+        let mut stream_sc = Vec::new();
+        let cfg_sc = Pcl3JobConfig {
+            dpi_x: 600,
+            dpi_y: 600,
+            color_mode: ColorMode::SingleContone,
+            ernie_threshold: 0,
+            enable_color_lut: false,
+            enable_matterhorn: false,
+            ..Default::default()
+        };
+        encode_page_pcl3gui(&page, w, h, &cfg_sc, &mut stream_sc).unwrap();
+        let dec_sc = verify_and_decode_pcl3gui(&stream_sc).expect("PCL3GUI single-contone stream invalid");
+        assert_eq!(dec_sc.planes, 1);
+        assert_eq!(dec_sc.width, w);
+        assert_eq!(dec_sc.dpi_x, 600);
+        assert!(dec_sc.rows_decoded > 0 && dec_sc.rows_decoded <= h);
+        assert!(dec_sc.k_planes.is_empty(), "single contone must not emit a K plane");
+        // Pixel-exact reconstruction. CM10 works in 23-bit RGB (blue LSB always cleared).
+        for y in 0..dec_sc.rows_decoded {
+            let mut exp = page[y * w * 3..(y + 1) * w * 3].to_vec();
+            for x in 0..w {
+                exp[x * 3 + 2] &= 0xFE;
+            }
+            assert_eq!(dec_sc.rgb_planes[y], exp, "contone RGB mismatch at row {}", y);
+        }
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub enum ColorMode {
     ColorDualPlane,
     /// Monochrome 1-bit K-only mode (CM9) with Floyd-Steinberg error diffusion or Bayer dither.
     MonoBlackOnly,
+    /// Single 24bpp contone plane (CM10), printer does halftoning/color separation.
+    /// This is what the original HP DeskJet 1200 OCM actually emits (CRD `g12W`,
+    /// plane descriptor `0A 01 20 01` = CM10 32bpp) for BOTH color and grayscale pages.
+    SingleContone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +138,10 @@ pub fn build_crd_format6(dpi_x: u16, dpi_y: u16, color_mode: ColorMode) -> Vec<u
             0x06, 0x07, 0x00, 0x01, // Format 6, Mono flags, 1 plane
             dx[0], dx[1], dy[0], dy[1], 0x09, 0x00, 0x01, 0x01, // Plane 0: K, CM9, 1bpp
         ],
+        ColorMode::SingleContone => vec![
+            0x06, 0x07, 0x00, 0x01, // Format 6, single-plane flags, 1 plane
+            dx[0], dx[1], dy[0], dy[1], 0x0A, 0x01, 0x20, 0x01, // Plane 0: CM10, 32bpp contone
+        ],
     }
 }
 
@@ -169,21 +177,23 @@ pub fn encode_page_pcl3gui<W: Write>(
         hdr.extend_from_slice(b"@PJL JOB NAME=\"HP1200_RustOpt\"\n");
         hdr.extend_from_slice(b"@PJL ENTER LANGUAGE=PCL3GUI\n");
     }
-    write!(
-        hdr,
-        "\x1b&l{}A\x1b&l{}H\x1b&l{}M\x1b&l0S\x1b*o{}M\x1b&u{}D\x1b*t{}R",
-        cfg.paper_size_code,
-        cfg.input_bin_code,
-        cfg.media_type_code,
-        cfg.quality.pcl_code(),
-        cfg.dpi_x,
-        cfg.dpi_x
-    )?;
+    // Page setup reproducing the ORIGINAL HP OCM ground-truth order (see engine.rs):
+    //   E | &l0S | &l#H | *o5W[0D 03 00 03 EC] | *o#M | &l#A | &l#M |
+    //   *o5W[0B 01 00 00 00] | &u#D | *t#R | CRD | *r#S | &l-2H | *r1A | *p0Y
+    hdr.extend_from_slice(b"\x1bE\x1b&l0S");
+    write!(hdr, "\x1b&l{}H", cfg.input_bin_code)?;
+    hdr.extend_from_slice(b"\x1b*o5W\x0d\x03\x00\x03\xec"); // HP config payload 1
+    write!(hdr, "\x1b*o{}M", cfg.quality.pcl_code())?;
+    write!(hdr, "\x1b&l{}A", cfg.paper_size_code)?;
+    write!(hdr, "\x1b&l{}M", cfg.media_type_code)?;
+    hdr.extend_from_slice(b"\x1b*o5W\x0b\x01\x00\x00\x00"); // HP config payload 2
+    write!(hdr, "\x1b&u{}D\x1b*t{}R", cfg.dpi_x, cfg.dpi_x)?;
 
     let crd = build_crd_format6(cfg.dpi_x, cfg.dpi_y, cfg.color_mode);
     write!(hdr, "\x1b*g{}W", crd.len())?;
     hdr.extend_from_slice(&crd);
-    write!(hdr, "\x1b*r{}S\x1b*r1A", width)?;
+    write!(hdr, "\x1b*r{}S", width)?;
+    hdr.extend_from_slice(b"\x1b&l-2H\x1b*r1A\x1b*p0Y");
 
     writer.write_all(&hdr)?;
     stats.header_bytes = hdr.len();
@@ -366,6 +376,23 @@ pub fn encode_page_pcl3gui<W: Write>(
                         }
                     }
                 }
+                ColorMode::SingleContone => {
+                    flush_blank_y(&mut pending_blank_y, &mut cmd_buf, writer, &mut stats, &mut cm9, &mut cm10)?;
+                    match cm10.encode_row(row_rgb) {
+                        Cm10RowResult::AllWhiteUnchanged | Cm10RowResult::IdenticalToSeed => {
+                            writer.write_all(b"\x1b*b0W")?;
+                            stats.wire_output_bytes += 5;
+                        }
+                        Cm10RowResult::Compressed(n) => {
+                            cmd_buf.clear();
+                            write!(cmd_buf, "\x1b*b{}W", n)?;
+                            writer.write_all(&cmd_buf)?;
+                            writer.write_all(cm10.output())?;
+                            stats.rgb_cm10_bytes += n;
+                            stats.wire_output_bytes += cmd_buf.len() + n;
+                        }
+                    }
+                }
             }
         }
 
@@ -375,8 +402,10 @@ pub fn encode_page_pcl3gui<W: Write>(
     // Trailing white rows at bottom of page do NOT even need to be sent — End Raster + Eject finishes the page!
     stats.blank_rows_skipped += pending_blank_y;
 
-    // 4. End Raster Graphics + Eject + UEL
-    let trailer = b"\x1b*rC\x1b&l-2H\x1b%-12345X";
+    // 4. End Raster Graphics + Form Feed (eject) + ESC E (reset) + UEL.
+    // Ground truth: the original HP OCM ejects with FF (0x0C), NOT &l-2H (which is
+    // a page-setup command). Without FF the page is never imaged/ejected -> blank.
+    let trailer = b"\x1b*rC\x0c\x1bE\x1b%-12345X";
     writer.write_all(trailer)?;
     stats.wire_output_bytes += trailer.len();
 
@@ -414,6 +443,10 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
     let mut dpi_x = 0u16;
     let mut dpi_y = 0u16;
     let mut planes = 0u8;
+    // planes==1 is ambiguous: MonoBlackOnly (CM9 1-bit K) vs SingleContone (CM10
+    // 24bpp contone). Distinguish by the CRD plane-0 compression-method byte:
+    // 0x0A = CM10 contone, 0x09 = CM9 mono K.
+    let mut single_contone = false;
     let mut in_raster = false;
 
     let mut seed_k: Vec<u8> = Vec::new();
@@ -424,8 +457,16 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
     let mut cur_plane_idx = 0u8;
 
     while pos < stream.len() {
-        if stream[pos] != 0x1B {
-            return Err(format!("expected ESC at byte {}, got 0x{:02X}", pos, stream[pos]));
+        let b0 = stream[pos];
+        if b0 != 0x1B {
+            // Skip non-ESC control bytes that legitimately appear between commands:
+            // FF (0x0C, page eject), CR/LF, and NUL spooler padding. Anything else
+            // where an ESC command is expected is genuine corruption.
+            if b0 == 0x0C || b0 == 0x0D || b0 == 0x0A || b0 == 0x00 {
+                pos += 1;
+                continue;
+            }
+            return Err(format!("expected ESC at byte {}, got 0x{:02X}", pos, b0));
         }
         pos += 1;
         if pos >= stream.len() {
@@ -434,6 +475,12 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
         // Check UEL trailer `\x1b%-12345X`
         if stream[pos..].starts_with(b"%-12345X") {
             break;
+        }
+        // `ESC E` is the two-byte PCL reset (no group/sub/parameter). The original
+        // HP OCM emits it at page start and page end; consume it and continue.
+        if stream[pos] == b'E' {
+            pos += 1;
+            continue;
         }
         let grp = stream[pos];
         pos += 1;
@@ -474,6 +521,7 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
                     return Err(format!("unexpected CRD format {}", crd[0]));
                 }
                 planes = crd[3];
+                single_contone = planes == 1 && crd[8] == 0x0A;
                 dpi_x = u16::from_be_bytes([crd[4], crd[5]]);
                 dpi_y = u16::from_be_bytes([crd[6], crd[7]]);
             }
@@ -500,9 +548,14 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
                     seed_rgb[x * 3 + 2] = 0xFE;
                 }
                 for _ in 0..skip {
-                    k_planes.push(vec![0u8; width.div_ceil(8)]);
-                    if planes == 2 {
+                    if single_contone {
+                        // Single contone: one CM10 24bpp plane per row (no K plane).
                         rgb_planes.push(seed_rgb.clone());
+                    } else {
+                        k_planes.push(vec![0u8; width.div_ceil(8)]);
+                        if planes == 2 {
+                            rgb_planes.push(seed_rgb.clone());
+                        }
                     }
                 }
             }
@@ -514,7 +567,20 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
                 let payload = &stream[pos..pos + n];
                 pos += n;
 
-                if cur_plane_idx == 0 {
+                if single_contone {
+                    // Single contone (original HP format): every W row is one CM10
+                    // 24bpp contone plane; the printer halftones/separates. No K plane.
+                    let mut out_rgb = vec![0xFFu8; seed_rgb.len()];
+                    if n == 0 {
+                        out_rgb.copy_from_slice(&seed_rgb);
+                    } else {
+                        decode_cm10_row(payload, &seed_rgb, &mut out_rgb)
+                            .map_err(|e| format!("CM10 decode error: {}", e))?;
+                        seed_rgb.copy_from_slice(&out_rgb);
+                    }
+                    rgb_planes.push(out_rgb);
+                    cur_plane_idx = 0;
+                } else if cur_plane_idx == 0 {
                     let mut out_k = vec![0u8; seed_k.len()];
                     if n == 0 {
                         out_k.copy_from_slice(&seed_k);
@@ -542,6 +608,15 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
                     cur_plane_idx = 0;
                 }
             }
+            (b'*', b'o', b'W') => {
+                // HP "configure raster/output" command carries an inline payload
+                // (e.g. ESC*o5W[0D 03 00 03 EC]). Skip the payload to stay aligned.
+                let n = param as usize;
+                if pos + n > stream.len() {
+                    return Err("truncated *oW payload".into());
+                }
+                pos += n;
+            }
             _ => {}
         }
     }
@@ -551,7 +626,7 @@ pub fn verify_and_decode_pcl3gui(stream: &[u8]) -> Result<DecodedPcl3Page, Strin
         dpi_x,
         dpi_y,
         planes,
-        rows_decoded: k_planes.len(),
+        rows_decoded: k_planes.len().max(rgb_planes.len()),
         y_skips,
         k_planes,
         rgb_planes,

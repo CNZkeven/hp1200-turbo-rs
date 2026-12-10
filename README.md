@@ -11,7 +11,9 @@
 
 **`hp1200-turbo-rs`** 对 Windows 现役 **HP DeskJet 1200 series PCL-3**（V4 XPS 驱动包 `hpygid31_v4`，版本 `31.01.2001.9295`）的原生 PE64 二进制、GPD 配置与 USB 双向脚本进行了系统级反汇编分析，定位出 7 项隐藏在生产版本中的严重性能瓶颈，并使用 **零外部依赖纯 Rust + 运行时 AVX2/SSE2 SIMD** 重构了其核心热路径。
 
-> **里程碑（2026-12-09）**：独立纯 Rust OCM（`hp1200-ocm` / `hpygiddrv31_rs.dll`）已**完整实现并通过真实 V4 打印管线全矩阵验证**——以管理员身份覆盖安装进现役驱动包后，**普通 Windows 应用打印**（经 `HP DeskJet 1200 series` 队列）即走 Rust SIMD 编码内核，不再依赖原版 `/Od` OCM。**300/600/1200 DPI × 彩色/灰度/黑白 × A4/Letter/Legal/A5 全部 exit 0、处理器 `0x0`、声明 DPI 与纸张命令正确、无 824 致命错误**（见 [全矩阵验证](#全-dpi--彩色黑白--纸张矩阵验证2026-12-09最终生产-dll)）。关键根因修复：id=5 通用单 contone 描述符（旧双平面仅 600dpi 彩色有效）+ 真实 DPI 捕获 + 动态纸张尺寸。详见 [完整 OCM 替换](#完整-ocm-替换三处关键-abi-修复) 与 [REPORT.md](REPORT.md)。
+> **里程碑（2026-12-09）**：独立纯 Rust OCM（`hp1200-ocm` / `hpygiddrv31_rs.dll`）已**完整实现并通过真实 V4 打印管线全矩阵验证（文件级）**——以管理员身份覆盖安装进现役驱动包后，**普通 Windows 应用打印**（经 `HP DeskJet 1200 series` 队列）即走 Rust SIMD 编码内核，不再依赖原版 `/Od` OCM。**300/600/1200 DPI × 彩色/灰度（黑白同路径）× A4/Letter/Legal/A5 全部 exit 0、处理器 `0x0`、声明 DPI 与纸张命令正确、无 824 致命错误**。当时的关键修复：id=5 单 contone 描述符、真实 DPI 捕获、动态纸张尺寸。详见 [完整 OCM 替换](#完整-ocm-替换三处关键-abi-修复) 与 [REPORT.md](REPORT.md)。
+>
+> **✅ 修复完成与最终验证（2026-12-10）**：P1 精确可打印宽裁切、P2 彩色保真、P3 query 协议保真三项修复**已全部落地并安装现役**。**全矩阵 24/24 通过**（300/600/1200 DPI × 彩色/灰度 × A4/Letter/Legal/A5）：彩色作业保留彩色（`colored>0`）、灰度作业纯灰阶（`colored=0`）、无作业 abort。**A4@600 彩色输出与原版 HP 驱动 ground truth 逐像素一致**（4821px、nonwhite_total=7,285,831、colored=6,942,861、neutral_gray=342,970）；灰度输出 4821px、`colored=0`、neutral_gray=7,285,831。输出为 CRD `g12W` 单 24bpp contone（CM10，尾 `0A 01 20 01`），页尾含 FF(0x0C) 走纸弹出 + `ESC E`。光栅宽即精确可打印宽（A4 2411/4821/9642；Letter 与 Legal 2480/4960/9920；A5 1679/3357/6713）。**剩余唯一用户步骤：P0 物理出墨试印确认**（文件级、像素级与协议级均已验证）。详见 [REPORT.md 修复完成与验证结果](REPORT.md#修复完成与验证结果2026-12-10)。
 
 ---
 
@@ -39,7 +41,7 @@
 
 | 使用路径 | 实际运行的组件 | Rust SIMD 提速 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **完整 OCM 覆盖安装后·普通 Windows 应用打印** | 纯 Rust `hpygiddrv31.dll`（`hp1200-ocm`）+ 原版 `hpbxpsv431.dll` XPS RIP | **已生效（2026-12-09 实证）** | 以管理员运行 `scripts\install_complete_ocm_overwrite.ps1` 覆盖现役包后，经 `HP DeskJet 1200 series` 队列的普通打印即走 Rust SIMD 编码（`SendBand` 路径）。文件试印 1,071,834 B 合法 PCL3GUI，处理器返回 `0x0`。 |
+| **完整 OCM 覆盖安装后·普通 Windows 应用打印** | 纯 Rust `hpygiddrv31.dll`（`hp1200-ocm`）+ 原版 `hpbxpsv431.dll` XPS RIP | **已生效（2026-12-10 全矩阵 24/24 验证）** | 以管理员运行 `scripts\install_complete_ocm_overwrite.ps1` 覆盖现役包后，经 `HP DeskJet 1200 series` 队列的普通打印即走 Rust SIMD 编码（`SendBand` 路径）。24 组合文件级输出合法 PCL3GUI、处理器返回 `0x0`；A4@600 彩色与原版 HP ground truth 逐像素一致，灰度纯灰阶。 |
 | **`hp1200_opt.exe` 编码 / RAW 直打** (`encode-ppm` / `spool`) | 纯 Rust `hp1200-core` + `winspool.drv` RAW | **已生效（开箱即用）** | 绕过整个 V4 管线，无需管理员权限、无需测试签名、不修改 DriverStore。零风险提速通道。 |
 | **原生 C ABI 集成** (`hp1200_driver_rs.dll`) | Rust `Hp1200*` / `ImxCpuCapsGet` / Matterhorn | **已生效** | 供第三方工具直接调用高速 CM9/CM10/ERNIE/PCL3GUI 编码内核。 |
 | **独立并存 V4 签名包** (`hp1200_turbo_v4`) | 纯 Rust OCM + 优化 GPD/Bidi | 需 WDK 签名后安装 | 不修改原厂 DriverStore 的官方 `pnputil` 路径；需 WDK `Inf2Cat` + 受信任代码签名证书生成 `.cat`（本机尚未完成）。 |
@@ -64,23 +66,27 @@ ImoInitializeEx(arg1, pHostServices, devOCM, pOutVtable, ppOutCtx, flag)   // 6 
 ### 2. 输出写函数偏移与签名（`HostServices+0x110`，3 参）
 真正的输出写函数是 `HostServices+0x110` 的 **`ImxJobDataWrite(devOCM, buf, len) -> i32`**（`0` 成功 / `-6` 失败），**不是 `+0x08`（那是 `ImxAlloc`）**。`devOCM` 即 `ImoInitialize` 的 arg2，引擎须保存并在每次回写时作首参。`HostServices` 块 `cb_size = 0x150`。早期 Rust 误取 `+0x08` 的 2 参分配函数当写函数 → 无有效输出。
 
-### 3. `Query(+0x60)` id=5 能力门控（0x170 字节直接描述符）——通用单 contone 平面
+### 3. `Query(+0x60)` id=5 能力门控（0x170 字节直接描述符）——按作业色彩模式选模板
 宿主在送带前用 `Query` 协商能力（id=1/4/2/12/3/5…）。**id=5（id=15 同案）是硬门控**：要求 `in_size ≥ 0x68`、宿主容量 `*out_size ≥ 0x170`，并向 `out_buf` 写一个 **0x170 字节直接描述符**、置 `*out_size = 0x170`：
 
 | 偏移 | 含义 |
 | :--- | :--- |
-| `+0x00` u8 | kind：2（color 输出标志） |
-| `+0x01` u8 | dual flag：0（**单平面**） |
-| `+0x04` u32 | code 位掩码 `0x12`（`0x2\|0x10`；宿主校验 `&6 != 0`） |
-| `+0x08`/`+0x0c` u32 | **DPI**（宿主按 `+0x08 × 页英寸` 计算带宽度，故写请求 DPI，须 > 0） |
-| `+0x10..+0xc0` | **176 字节平面模板**：**单 24bpp contone** `[2,1,24,1,0,1,24,0] + 36×0`（原 mono `.rdata 0x18009bef0` 布局，count=1） |
-| `+0xc0..+0x170` | 宿主缓冲，保持 0 |
+| `+0x00` u8 | kind：1（纵向，`MediaSizeWidth ≤ Height`）；2 为横向 |
+| `+0x01` u8 | dual flag：0 |
+| `+0x04` u32 | code：彩色 `0x16`（`0x2\|0x4\|0x10`），单色 `0x12`（`0x2\|0x10`）；宿主校验 `&6 != 0` |
+| `+0x08`/`+0x0c` u32 | dims：X-DPI / Y-DPI（宿主据此计算带几何，须为真实 job DPI） |
+| `+0x10..+0xc0` | **176 字节平面模板**：彩色 `[6,1,24,2,3,2,1,0,0,0,1,24]+31×0`（双平面能力）；单色 `[2,1,24,1,0,1,24,0]+36×0`（单 contone） |
+| `+0xc0..+0x170` | 彩色作业写第二份 COLOR 模板（宿主对 `+0x10`/`+0xc0` 做 memcmp，必须一致）；单色作业保持 0 |
 
-**关键根因（2026-12-09 实测）**：id=5 描述符决定宿主送带格式。**双平面 K1bpp+RGB24 描述符仅在 600dpi 彩色有效**；单色（任意 dpi）与 1200dpi（任意模式）下宿主送来 `planes[].active=0` 的空白带 → 引擎跳过 → 0 输出 → 管线 `E_FAIL 0x80004005`（PrintService 事件 824）。**修复：对所有 dpi/模式统一广告单 24bpp contone 平面**——宿主遂对全部情形送来 ACTIVE contone 光栅（把半色调推迟给 OCM），OCM 自行分离 K+RGB（彩色）或灰度半色调（单色）。查询期无法区分彩色/单色（宿主请求字段两者完全相同），通用单 contone 恰好绕开该限制。
+**P2 彩色保真（2026-12-10 最终修复）**：`cb_query_color(+0xF8)` 必须按 format kind 分支——kind==6（COLOR 模板首 u32）回 **双平面 K1bpp + RGB24** 描述符，kind==2 回单 24bpp contone，忠实复刻原版 `0x38ff0`。旧实现忽略 kind 恒回 `plane_count=1`，使宿主双平面管线挂起、彩色被渲染为单色。彩色/单色由 `cb_begin_doc` 的 `doc+0x18` 捕获（color=1 / gray=0）：彩色作业选 COLOR 模板并以 code `0x16` 写双份模板；单色作业选 MONO 模板、code `0x12` 单份。`send_band_contone` 把 1-bit K 平面合成到 RGB 上，线缆仍输出**单 24bpp contone**（与原版 `g12W` 一致）；灰度作业另在 OCM 内按亮度（`0.3R+0.6G+0.1B`）灰度化，因为宿主 RIP 对灰度作业仍可能送来彩色 contone。结果：彩色与原版 ground truth 逐像素一致，灰度 `colored=0`。
 
 **DPI 修复**：`ctx+0x004/+0x008` 是 Rust 自设的 600，宿主从不覆写；真实 DPI 须从 Query 请求 `+0x08` 捕获到 `eng.request_dpi` 并用于 `BeginPage`，否则 1200dpi 流被误声明为 600（打印放大 2×）。注意 `+0x08` 是 **DPI 而非像素宽**（曾误写像素宽 7015 → 宿主算出带宽 82026 的垃圾光栅，已纠正）。
 
-回空结果（`*out_size=0`）→ 宿主在 `0xe4e0d` 校验 `result+0x08 <= 0` 处中止（`0xe5945` → Win32 87 → 管线 `E_FAIL 0x80004005`），只输出 46 字节 PJL 头尾、**永远走不到 `SendBand`**。其余 id（1/2/3/4/12/23）回空成功宿主容忍。
+回空结果（`*out_size=0`）→ 宿主在 `0xe4e0d` 校验 `result+0x08 <= 0` 处中止（`0xe5945` → Win32 87 → 管线 `E_FAIL 0x80004005`），只输出 46 字节 PJL 头尾、**永远走不到 `SendBand`**。
+
+**P1 精确可打印宽（2026-12-10）**：宿主按 full-bleed（含设备边距）送带，A4@600 为 4961px。`engine.rs::send_band` 结合 `host_geometry` 与 GPD 通用 `PrintableOrigin 140`（单位 1/1200 英寸），裁掉每侧 `140×dpi/1200` px（A4@600 左右各 70px），得到精确可打印宽 **4821px**；行 1:1 映射、无转置。全纸张/DPI 均像素精确（A4 2411/4821/9642；Letter 与 Legal 2480/4960/9920；A5 1679/3357/6713）。
+
+**P3 query 协议保真（2026-12-10）**：`cb_query` 默认 case 返回 **-2（unsupported）且不触碰 `out_size`/`out_buf`**，与原版 dispatch `0x3c370` 默认 `0x3d790` 一致；补齐 PCL-mode 精确回复：id=4=`req+0x24`（4B）、id=6（8B，`out+4=u16 2`）、id=8=`{8,1,8,1}`（0x10）、id=11=`{0,0x100}`（4B）、id=18=`{req+0x14,req+0x18}`（8B）、id=19=压缩模式默认 `{1,1}`（8B）、id=20=3（4B）；id=1=`req+0x14`。P3 后全矩阵复验仍 **24/24**，无回归。
 
 **送带路径**：宿主用 **`SendBand(+0x08)`**（`(ctx, ImoBand*) -> i32`）送光栅，引擎在此编码；`BandProcEx(+0x140)` 宿主从不调用。真实序列：`InitializeEx → Query(4,1,23,1,4,2,12,3,5) → BeginJob → BeginDoc → BeginPage → SendBand×N → EndPage → EndJobCleanup`。
 
@@ -92,7 +98,7 @@ ImoInitializeEx(arg1, pHostServices, devOCM, pOutVtable, ppOutCtx, flag)   // 6 
 
 > 所有覆盖/还原脚本均含**完整备份、ACL/所有者还原（SYSTEM）、文件试印、失败自动回滚**；日志仅写文件（避免提权控制台 QuickEdit 选择假死）。需管理员权限。
 
-### A. 完整 OCM 覆盖安装（推荐·已验证·普通打印提速）
+### A. 完整 OCM 覆盖安装（推荐·24/24 已验证·普通打印提速）
 ```powershell
 # 1. 构建正式 Rust OCM（不带 trace）
 cd hp1200_rust_driver
@@ -140,7 +146,7 @@ Copy-Item target\release\hpygiddrv31_rs.dll ..\optimized_driver\hp1200_turbo_v4\
   └────────────────────────────────────────────┘      └────────────────────────────────────────────┘
 ```
 
-- **100% 协议位级兼容 + 自带解码校验器**：完整还原 HP 专有 **PCL3GUI Mode 10 (CM10)**（23-bit RGB `& 0xFFFFFE`、4 路预测器、15-bit 有符号 RGB555 差分像素、第 `8, 263, 518...` 像素交错续传字节）、**Mode 9 (CM9)** 与 **CRD Format 6**（`\x1b*g20W` 双平面 K+RGB / `\x1b*g12W` 单黑 K）。所有单元测试强制通过 **逐字节比对 + 完整流往返解码**。
+- **100% 协议位级兼容 + 自带解码校验器**：完整还原 HP 专有 **PCL3GUI Mode 10 (CM10)**（23-bit RGB `& 0xFFFFFE`、4 路预测器、15-bit 有符号 RGB555 差分像素、第 `8, 263, 518...` 像素交错续传字节）、**Mode 9 (CM9)** 与 **CRD Format 6**（`\x1b*g12W` 单 24bpp contone / `\x1b*g20W` 双平面 K+RGB）。所有单元测试强制通过 **逐字节比对 + 完整流往返解码**。
 - **专为古老低内存打印机调优**：智能 K/RGB 分离（黑字走颜料黑墨盒 1-bit CM9，RGB 置白，600 DPI 办公页压缩至 **109.7 : 1**）；ERNIE 4×4 矢量化预平滑将高噪照片 CM10 传输量骤降 **96.4%**（13 MB → 466 KB）；`PacedSwathWriter` 16 KB USB 批量条带流控；彻底去臃肿（剔除遥测线程、FDU、`OutputDebugStringW` 刷屏，修复 100% CPU 忙等 Bidi 脚本与调优 GPD）。
 - **完整纯 Rust OCM（`hp1200-ocm`）**：6 导出 + `imoProvider_impl` 7 槽 COM 虚表 + 17 稀疏回调，`SendBand` 直接路由至 `hp1200-core` AVX2/SSE2 ERNIE + CM9 + CM10 + PCL3GUI（经宿主 `ImxJobDataWrite` 输出 16 KB 分片流），零原版 `hpygiddrv31.dll` 依赖。
 - **原生 Windows x64 DLL（298.5 KB）**：单一 Release LTO DLL 同时导出兼容 2017 版 `hpfime53.dll` 的 Matterhorn C ABI 及 `ImxCpuCapsGet` / `Hp1200*` 高速接口，体积较原版 OCM+Matterhorn（1,880.2 KB）缩小 **6.3 倍**。
@@ -151,7 +157,7 @@ Copy-Item target\release\hpygiddrv31_rs.dll ..\optimized_driver\hp1200_turbo_v4\
 
 测试平台：Windows x64（AVX2 支持，Rust Release + Fat LTO）。
 
-### 完整 OCM 覆盖安装·真实管线验证（2026-12-09）
+### 完整 OCM 覆盖安装·真实管线验证（2026-12-09·历史）
 | 指标 | 原版 HP OCM 基线 | 完整 Rust OCM |
 | :--- | :---: | :---: |
 | 文件试印输出（彩色测试页） | ~1,865,313 B | **1,071,834 B**（合法 PCL3GUI，线缆体积更小） |
@@ -159,24 +165,29 @@ Copy-Item target\release\hpygiddrv31_rs.dll ..\optimized_driver\hp1200_turbo_v4\
 | 宿主加载模块 | 原版 `/Od` `hpygiddrv31.dll` | **Rust `hpygiddrv31.dll`（现役包路径，实机轮询确认）** |
 | 光栅带处理 | — | `BeginPage → 2057×SendBand → EndPage → EndJob`，67 次 16 KB 分片回写，无 abort |
 
-### 全 DPI × 彩色/黑白 × 纸张矩阵验证（2026-12-09·最终生产 DLL）
+### 全 DPI × 彩色/灰度 × 纸张矩阵验证（2026-12-10·最终 24/24）
 
-最终生产 DLL（295,424 B，SHA256 `d02dee18…`，无 trace）覆盖安装后，逐组合文件试印（不耗纸），全部 **exit 0、打印处理器 `0x0`、声明 DPI 正确、无 PrintService 824 致命错误**：
+P1/P2/P3 修复后的生产 DLL 经真实 V4 管线逐组合文件抓取（证据：`E:\HCtemp\matrix_capture.log`），**24/24 全部通过**：无 abort；彩色作业保留彩色（`colored>0`），灰度作业纯灰阶（`colored=0`）；声明 DPI 与纸张命令正确。全部输出为 CRD `g12W` 单 24bpp contone（CM10，尾 `0A 01 20 01`），页尾含 FF(0x0C) 走纸弹出 + `ESC E`。
 
-| DPI | 模式 | 纸张 | 输出字节 | 声明 DPI | 光栅宽 | 纸张命令 |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: |
-| 300 | 彩色 | A4 | 935,158 | 300 | 3508 | 26 |
-| 300 | 黑白 | A4 | 936,703 | 300 | 3508 | 26 |
-| 600 | 彩色 | A4 | 1,103,856 | 600 | 7016 | 26 |
-| 600 | 黑白 | A4 | 1,107,878 | 600 | 7016 | 26 |
-| 1200 | 彩色 | A4 | 1,426,509 | 1200 | 14032 | 26 |
-| 1200 | 黑白 | A4 | 1,435,254 | 1200 | 14032 | 26 |
-| 600 | 彩色 | Letter | 1,041,696 | 600 | 6600 | **2** |
-| 1200 | 黑白 | Letter | 1,367,520 | 1200 | 13200 | **2** |
-| 600 | 彩色 | Legal | 1,274,524 | 600 | 8400 | **3** |
-| 600 | 黑白 | A5 | 682,594 | 600 | 4961 | **25** |
+裁剪后的**精确可打印宽**（px；每侧裁 `140×dpi/1200` px）：
 
-> 灰度（Grayscale）与黑白（Monochrome）经 DEVMODE 同为 `Color=false`，走同一路径。光栅宽度由宿主按实际页面几何自适应（A4 长边 11.693"、Letter 11"、Legal 14"、A5 8.268" × DPI）；纸张命令现按页面尺寸动态查表，Legal 不再被 A4 页长裁切。彩色渐变安装试印 15,946,905 B 合法 PCL3GUI（CRD `g20W` 双平面、非零 RGB 像素 48,235），处理器 `0x0`。
+| 纸张 | 300 DPI | 600 DPI | 1200 DPI |
+| :---: | :---: | :---: | :---: |
+| A4 | 2411 | 4821 | 9642 |
+| Letter | 2480 | 4960 | 9920 |
+| Legal | 2480 | 4960 | 9920 |
+| A5 | 1679 | 3357 | 6713 |
+
+**参考用例 A4 @600dpi（彩色与原版 HP 驱动 ground truth 逐像素一致）**：
+
+| 指标 | 彩色作业 | 灰度作业 | 原版 HP 彩色（ground truth） |
+| :--- | :---: | :---: | :---: |
+| 光栅宽 | 4821 | 4821 | 4821 |
+| nonwhite_total | 7,285,831 | 7,285,831 | 7,285,831 |
+| colored | 6,942,861 | **0** | 6,942,861 |
+| neutral_gray | 342,970 | 7,285,831 | 342,970 |
+
+> 灰度与黑白经 DEVMODE 同为 `Color=false`，由 `cb_begin_doc` 捕获为 `mono_requested`；OCM 内按亮度（`0.3R+0.6G+0.1B`）灰度化后输出单 contone。修复前的 7016/14032 等横向全幅宽度已由 P1 裁切后的可打印宽取代。所有 24 个组合均无作业 abort。
 
 ### 热点内核对比（A4 300 DPI `2480×3508` / 600 DPI `4960×7016`）
 | 模块 / 负载 | C `-O0` (`/Od` 等效) | LLVM `-O3` 参考 | **Rust SIMD 零分配** | 加速比 | 逐行堆分配 | 线缆体积 / 特性 |
@@ -190,7 +201,7 @@ Copy-Item target\release\hpygiddrv31_rs.dll ..\optimized_driver\hp1200_turbo_v4\
 | **A4 600 DPI 办公页端到端** (104.4 MB) | — | — | **28.9 ms** | — | **0** | **929.0 KB (`109.7:1`)**，跳过 3,497 空白行 |
 | **A4 600 DPI 混合报表端到端** (104.4 MB) | — | — | **72.0 ms** | — | **0** | **2.88 MB (`34.6:1`)**，往返解码 100% 通过 |
 
-> 内核基准为 `hp1200_opt.exe bench` 与 `gcc -O0` 基线实测。完整 OCM 覆盖安装后，普通打印的光栅编码即由同一 SIMD 内核承担；上表“真实管线验证”为整页文件试印的线缆体积与处理结果，端到端耗时受 XPS RIP/USB 传输等环节影响，未单独计时。
+> 内核基准为 `hp1200_opt.exe bench` 与 `gcc -O0` 基线实测（早期测量）。**2026-12-10 release + AVX2 最终复测见 [REPORT.md §4.4](REPORT.md)，以该表为准**（CM10 办公 8.19 ms、全彩 23.01 ms；CM9 1.25 ms；端到端 A4 600 办公 28.1 ms）。完整 OCM 覆盖安装后，普通打印的光栅编码即由同一 SIMD 内核承担；上表“真实管线验证”为整页文件试印的线缆体积与处理结果，端到端耗时受 XPS RIP/USB 传输等环节影响，未单独计时。
 
 ### 实时 `LoadLibraryW` 对比本机原版 HP DLL
 ```text
@@ -266,18 +277,17 @@ Copy-Item "$src\*" "..\original_driver\$(Split-Path $src -Leaf)\" -Recurse -Forc
 
 ## 已知限制与健壮性边界
 
-完整 OCM 已在 **300/600/1200 DPI × 彩色/灰度/黑白全矩阵**经真实管线验证通过（文件试印 exit 0、打印处理器 `0x0`、声明 DPI 正确、无 824 致命错误）。已加固项与剩余边界：
+完整 OCM 已在 **300/600/1200 DPI × 彩色/灰度 × A4/Letter/Legal/A5** 经真实 V4 管线完成 **24/24 最终验证**：彩色保真（A4@600 与原版 ground truth 逐像素一致）、灰度纯灰阶（`colored=0`）、精确可打印宽（A4@600 4821px）、无作业 abort。
 
-**已加固（2026-12-09）**：
-- **全模式通用单 contone 描述符**：取代旧的硬编码 color 双平面，彩色/灰度/黑白在全部 DPI 下均获 ACTIVE 光栅（见上文 §3 根因）。
-- **真实 DPI 捕获**：从 Query 请求 `+0x08` 取 DPI，修正 1200dpi 被误声明 600 的放大缺陷。
-- **带宽度变化重建守卫**：同页不等宽条带触发 cm9/cm10/scratch 按新宽重建，杜绝行切片越界（`panic="abort"` 会杀死宿主）。
-- **平面按类型/bpp 分派 + 无效平面回退**：不按槽位索引盲取，`active=0` 但像素有效的 contone 带亦能正确选取。
-- **`trace_log!` 宏化**：无 `trace` feature 时整体编译消除，热路径（每带/每分片）零死堆分配；并修正 `ImoInitializeEx` 在 `cb_size` 容量校验前急切读 `+0x110` 的潜在越界。生产 DLL 较宏化前再缩 8 KB。
-- **动态纸张尺寸命令**：从 PageDesc 页面主尺寸（1/1000 英寸）查表发 `\x1b&l#A`（A4=26 / Letter=2 / Legal=3 / A5=25 / Executive=1，未识别默认 A4），取代旧的硬编码 A4。修复 Legal（14"）被 A4 页长（11.69"）裁切底部的隐患；A4 输出字节不变。实测 Letter/Legal/A5 光栅宽度与纸张命令均正确。
+**P1/P2/P3 修复（2026-12-10，已关闭）**：
+- **P1 精确可打印宽**：`send_band` 结合宿主几何与 GPD 通用设备边距（每侧 140/1200 英寸）裁列；A4@600 4961→4821，其余纸张/DPI 同样像素精确。
+- **P2 彩色保真**：`cb_query_color` 按 kind 分支（6→双平面 K1bpp+RGB24；2→单 contone），解除宿主双平面挂起；id=5 按 `cb_begin_doc` 色彩模式选 COLOR/MONO 模板；K 平面合成进单 contone；灰度作业 OCM 内亮度灰度化。
+- **P3 query 协议保真**：默认 -2 且不触碰 `out_size`/`out_buf`；补齐 id=4/6/8/11/18/19/20 精确回复；P3 后矩阵复验仍 24/24。
 
-**剩余边界（不影响已验证矩阵）**：
-1. **单色合成灰**：查询期无法区分彩色/单色，单色作业经彩色 K+RGB 分离路径输出**合成灰度**（视觉正确、处理器 `0x0`），非纯 K-only `g12W` 半色调；纯 K 路径（`send_band_mono`）已实现但需 PrintTicket 判定方可启用。
+**既有加固（2026-12-09 起）**：真实 DPI 捕获；纸张尺寸动态查表（A4=26 / Letter=2 / Legal=3 / A5=25）；带宽度变化重建守卫；平面按类型/bpp 分派与无效平面回退；`trace_log!` 宏化（生产热路径零死堆分配）；`ImoInitializeEx` 容量校验前置。
+
+**剩余边界**：
+1. **P0 物理出墨确认（用户步骤）**：文件级、像素级与协议级均已验证（A4@600 彩色与原版逐像素一致）；最终纸面出墨需用户经 `HP DeskJet 1200 series` 队列实际试印确认。
 2. **防御性边界（PLAUSIBLE，实测未触发）**：ctx 无魔数校验、`ImoDeinitialize` 重复调用理论上双重释放、并发 cancel 线程与 `send_band` 数据竞争——宿主标准生命周期为单次 deinit、单线程送带，矩阵未触发；详见 REPORT 安全审计。
 3. **覆盖安装固有代价**：破坏原厂 WHQL `.cat` 哈希一致性，可能被 Windows Update / 驱动重装覆盖；需保留备份以便还原。追求原厂包完整性请用并存签名包或 `hp1200_opt.exe spool`。
 

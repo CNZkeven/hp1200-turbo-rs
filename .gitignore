@@ -36,3 +36,6 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local code-intelligence index (codegraph MCP) — tool-generated, not source
+.codegraph/
